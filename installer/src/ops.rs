@@ -719,6 +719,11 @@ fn install_launchers_and_shortcuts(
 
         return desktop_bin.or(Some(launcher_cmd));
     }
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        None
+    }
 }
 
 #[cfg(unix)]

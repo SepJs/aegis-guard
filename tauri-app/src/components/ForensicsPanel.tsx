@@ -1,5 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "../lib/ipc/core";
+import CustomSelect, { type SelectOption } from "./CustomSelect";
 import type {
   ScanSummary,
   FileScanResult,
@@ -7,6 +8,28 @@ import type {
   MalwareScanResult,
   AvEngineStats,
 } from "../types";
+
+const ENTROPY_FILTER_OPTIONS: SelectOption<string>[] = [
+  { value: "all", label: "All Entropy Results" },
+  { value: "high", label: "High Risk (>7.5)" },
+  { value: "medium", label: "Medium Risk (6.5–7.5)" },
+  { value: "normal", label: "Normal (<6.5)" },
+];
+
+const SIG_FAMILY_OPTIONS: SelectOption<string>[] = [
+  { value: "all", label: "All Families" },
+  { value: "TestSample", label: "Test Sample" },
+  { value: "Packer", label: "Packer" },
+  { value: "CoinMiner", label: "CoinMiner" },
+  { value: "WebShell", label: "WebShell" },
+  { value: "Ransomware", label: "Ransomware" },
+  { value: "Rootkit", label: "Rootkit" },
+  { value: "Backdoor", label: "Backdoor" },
+  { value: "Botnet", label: "Botnet" },
+  { value: "InfoStealer", label: "InfoStealer" },
+  { value: "Exploit", label: "Exploit" },
+  { value: "Trojan", label: "Trojan" },
+];
 
 function fmtBytes(n: number) {
   if (n < 1024) return `${n} B`;
@@ -30,7 +53,13 @@ function ResultRow({ r }: { r: FileScanResult }) {
 
   return (
     <>
-      <div className={`result-row result-row--${r.risk}`} onClick={() => setOpen((v) => !v)}>
+      <button
+        type="button"
+        className={`result-row result-row--${r.risk}`}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        style={{ width: "100%", textAlign: "left" }}
+      >
         <span className="result-name" title={r.path}>
           {fname}
         </span>
@@ -39,7 +68,7 @@ function ResultRow({ r }: { r: FileScanResult }) {
         <span className="result-mime">{r.mime_guess}</span>
         <span className="result-size">{fmtBytes(r.size_bytes)}</span>
         <span className={`risk-pill rp--${r.risk === "skipped" ? "skip" : r.risk}`}>{r.risk.toUpperCase()}</span>
-      </div>
+      </button>
       {open && (
         <div className="result-detail">
           <div className="meta-row">
@@ -103,8 +132,8 @@ export default function ForensicsPanel() {
       if (Array.isArray(results)) setMalwareResults(results);
       if (stats) setAvStats(stats);
       if (Array.isArray(uapps)) setWhitelistedApps(uapps);
-    } catch (err) {
-      console.error("Failed to load AV signatures & results:", err);
+    } catch (err: any) {
+      setAvNotice(`Failed to load AV engine data: ${err?.message || String(err)}`);
     }
   }, []);
 
@@ -113,8 +142,8 @@ export default function ForensicsPanel() {
       const res: any = await invoke("trust_user_app", { id, path, name });
       setAvNotice(`SAFEGUARD ENFORCED: ${res?.message || "Program whitelisted as trusted user software"}`);
       loadAvData();
-    } catch (err) {
-      console.error("Error trusting user app:", err);
+    } catch (err: any) {
+      setAvNotice(`Failed to whitelist program: ${err?.message || String(err)}`);
     }
   };
 
@@ -123,8 +152,8 @@ export default function ForensicsPanel() {
       const res: any = await invoke("send_target_to_sandbox", { id });
       setAvNotice(`SANDBOX ISOLATED: ${res?.message || "Target isolated in sandbox jail"}`);
       loadAvData();
-    } catch (err) {
-      console.error("Error isolating target in sandbox:", err);
+    } catch (err: any) {
+      setAvNotice(`Failed to isolate target in sandbox: ${err?.message || String(err)}`);
     }
   };
 
@@ -133,8 +162,8 @@ export default function ForensicsPanel() {
       const res: any = await invoke("confirm_malware_quarantine", { id });
       setAvNotice(`THREAT QUARANTINED: ${res?.message || "Malware neutralized"}`);
       loadAvData();
-    } catch (err) {
-      console.error("Error confirming malware:", err);
+    } catch (err: any) {
+      setAvNotice(`Failed to quarantine malware: ${err?.message || String(err)}`);
     }
   };
 
@@ -143,8 +172,8 @@ export default function ForensicsPanel() {
       await invoke("remove_user_whitelisted_app", { path });
       setAvNotice(`Safeguard protection removed for ${path}`);
       loadAvData();
-    } catch (err) {
-      console.error("Error removing whitelist:", err);
+    } catch (err: any) {
+      setAvNotice(`Failed to remove safeguard protection: ${err?.message || String(err)}`);
     }
   };
 
@@ -209,8 +238,8 @@ export default function ForensicsPanel() {
         );
         loadAvData();
       }
-    } catch (err) {
-      console.error("AV scan failed:", err);
+    } catch (err: any) {
+      setAvNotice(`AV scan failed: ${err?.message || String(err)}`);
     } finally {
       setAvScanning(false);
     }
@@ -283,8 +312,8 @@ export default function ForensicsPanel() {
         setAvNotice(res.message);
         loadAvData();
       }
-    } catch (err) {
-      console.error("Quarantine action failed:", err);
+    } catch (err: any) {
+      setAvNotice(`Quarantine action failed: ${err?.message || String(err)}`);
     }
   };
 
@@ -294,8 +323,8 @@ export default function ForensicsPanel() {
       await invoke("set_auto_remediation", { enabled: !current });
       setAvNotice(`Automated Malware Neutralization Engine ${!current ? "ARMED (Quarantines confirmed threats)" : "DISARMED (Manual Action Required)"}`);
       loadAvData();
-    } catch (err) {
-      console.error("Failed to toggle auto remediation:", err);
+    } catch (err: any) {
+      setAvNotice(`Failed to toggle auto-remediation: ${err?.message || String(err)}`);
     }
   };
 
@@ -318,89 +347,96 @@ export default function ForensicsPanel() {
     <div className="panel" id="forensics-panel">
       {/* Top Header */}
       <div className="panel-header">
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div className="seg-tabs" role="tablist" aria-label="Forensics mode">
           <button
-            className={`sm-btn ${mode === "antivirus" ? "sm-btn--active" : ""}`}
+            type="button"
+            role="tab"
+            aria-selected={mode === "antivirus"}
+            className={`seg-tab ${mode === "antivirus" ? "seg-tab--active" : ""}`}
             onClick={() => setMode("antivirus")}
-            style={{ fontWeight: 700 }}
           >
-            ANTIVIRUS &amp; MALWARE DETECTOR
+            Antivirus &amp; Malware
           </button>
           <button
-            className={`sm-btn ${mode === "entropy" ? "sm-btn--active" : ""}`}
+            type="button"
+            role="tab"
+            aria-selected={mode === "entropy"}
+            className={`seg-tab ${mode === "entropy" ? "seg-tab--active" : ""}`}
             onClick={() => setMode("entropy")}
-            style={{ fontWeight: 700 }}
           >
-            SHANNON ENTROPY INSPECTOR
+            Shannon Entropy
           </button>
         </div>
 
         {mode === "antivirus" && avStats && (
           <>
-            <span className="pstat" style={{ color: "var(--teall)", borderColor: "var(--teal)" }}>
-              ENGINE: {avStats.engine_version}
+            <span className="panel-meta">
+              Engine <strong>{avStats.engine_version}</strong> · <strong>{signatures.length}</strong> sigs
+              {avStats.quarantined_files > 0 ? (
+                <>
+                  {" · "}
+                  <strong style={{ color: "var(--amberl)" }}>{avStats.quarantined_files}</strong> quarantined
+                </>
+              ) : null}
             </span>
-            <span className="pstat">{signatures.length} SIGNATURES</span>
             {avStats.threats_blocked > 0 && (
               <span className="pstat pstat--warn">{avStats.threats_blocked} BLOCKED</span>
             )}
-            {avStats.quarantined_files > 0 && (
-              <span className="pstat" style={{ color: "var(--amberl)", borderColor: "var(--amber)" }}>
-                {avStats.quarantined_files} QUARANTINED
-              </span>
-            )}
             <button
-              className="sm-btn"
+              type="button"
+              className={`sm-btn sm-btn--compact ${avStats.auto_remediation_enabled ? "sm-btn--active" : ""}`}
               onClick={handleToggleAutoRemediation}
               style={{
-                background: avStats.auto_remediation_enabled ? "rgba(13,148,136,.15)" : "rgba(220,38,38,.12)",
+                borderColor: avStats.auto_remediation_enabled ? "var(--teal)" : "rgba(220,38,38,0.5)",
                 color: avStats.auto_remediation_enabled ? "var(--teall)" : "var(--redl)",
-                borderColor: avStats.auto_remediation_enabled ? "var(--teal)" : "var(--red)",
-                fontWeight: 700,
-                fontSize: 10,
+                background: avStats.auto_remediation_enabled ? "rgba(13,148,136,0.12)" : "rgba(220,38,38,0.1)",
               }}
               title="Automatically quarantines critical threats and takeover malware"
             >
-              {avStats.auto_remediation_enabled ? "AUTO-QUARANTINE: ARMED" : "AUTO-QUARANTINE: OFF"}
+              {avStats.auto_remediation_enabled ? "Auto-Quarantine: Armed" : "Auto-Quarantine: Off"}
             </button>
           </>
         )}
 
         {mode === "entropy" && summary && (
           <>
-            <span className="pstat">{summary.scanned_files} SCANNED</span>
+            <span className="panel-meta">
+              <strong>{summary.scanned_files}</strong> scanned · <strong>{summary.elapsed_ms}ms</strong>
+            </span>
             {summary.high_risk > 0 && <span className="pstat pstat--warn">{summary.high_risk} HIGH-RISK</span>}
-            <span className="scan-time">{summary.elapsed_ms}ms</span>
           </>
         )}
 
         <div className="toolbar-right">
           {mode === "antivirus" && (
             <button
+              type="button"
               className="btn-primary"
               onClick={runQuickSystemAvScan}
               disabled={avScanning}
               title="Inspect all live /proc process binaries and volatile directories (/dev/shm, /var/tmp)"
             >
-              {avScanning ? "SCANNING HOST…" : "QUICK SYSTEM AV SCAN"}
+              {avScanning ? "Scanning Host…" : "Quick System AV Scan"}
             </button>
           )}
           {mode === "entropy" && summary && (
             <>
-              <select className="filter-select" value={filter} onChange={(e) => setFilter(e.target.value)}>
-                <option value="all">ALL ENTROPY RESULTS</option>
-                <option value="high">HIGH RISK (&gt;7.5)</option>
-                <option value="medium">MEDIUM RISK</option>
-                <option value="normal">NORMAL</option>
-              </select>
+              <CustomSelect
+                id="select-entropy-filter"
+                ariaLabel="Filter entropy results"
+                value={filter}
+                options={ENTROPY_FILTER_OPTIONS}
+                onChange={setFilter}
+              />
               <button
+                type="button"
                 className="sm-btn"
                 onClick={() => {
                   setSummary(null);
                   setFilter("all");
                 }}
               >
-                NEW SCAN
+                New Scan
               </button>
             </>
           )}
@@ -413,8 +449,13 @@ export default function ForensicsPanel() {
               if (f) handleFileSelected(f);
             }}
           />
-          <button className="sm-btn" onClick={() => inputRef.current?.click()} disabled={scanning || avScanning}>
-            BROWSE FILE…
+          <button
+            type="button"
+            className="sm-btn"
+            onClick={() => inputRef.current?.click()}
+            disabled={scanning || avScanning}
+          >
+            Browse File…
           </button>
         </div>
       </div>
@@ -424,14 +465,14 @@ export default function ForensicsPanel() {
         <div
           style={{
             padding: "8px 14px",
-            background: avNotice.includes("ALERT") || avNotice.includes("failed") || avNotice.includes("error")
+            background: avNotice.includes("ALERT") || avNotice.includes("failed") || avNotice.includes("Failed") || avNotice.includes("error")
               ? "rgba(220,38,38,.12)"
               : "rgba(13,148,136,.12)",
             borderBottom: "1px solid var(--border)",
-            color: avNotice.includes("ALERT") || avNotice.includes("failed") || avNotice.includes("error")
+            color: avNotice.includes("ALERT") || avNotice.includes("failed") || avNotice.includes("Failed") || avNotice.includes("error")
               ? "var(--redl)"
               : "var(--teall)",
-            fontSize: 11,
+            fontSize: 11.5,
             fontWeight: 600,
             display: "flex",
             alignItems: "center",
@@ -439,8 +480,8 @@ export default function ForensicsPanel() {
           }}
         >
           <span>{avNotice}</span>
-          <button onClick={() => setAvNotice(null)} style={{ color: "var(--tx2)", fontSize: 11, cursor: "pointer" }}>
-            ×
+          <button type="button" onClick={() => setAvNotice(null)} style={{ color: "var(--tx2)", fontSize: 13 }}>
+            ✕
           </button>
         </div>
       )}
@@ -451,7 +492,7 @@ export default function ForensicsPanel() {
           {/* Real File & Payload Scanner Bar */}
           <div
             style={{
-              padding: "10px 14px",
+              padding: "10px 16px",
               background: "var(--bg1)",
               borderBottom: "1px solid var(--border)",
               display: "flex",
@@ -459,53 +500,51 @@ export default function ForensicsPanel() {
               gap: 8,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <span style={{ fontSize: 10, color: "var(--tx2)", letterSpacing: "0.08em", fontWeight: 700 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+              <span style={{ fontSize: 10.5, color: "var(--tx2)", letterSpacing: "0.06em", fontWeight: 700 }}>
                 HOST FILE &amp; PAYLOAD BYTE SCANNER
               </span>
-              <span style={{ fontSize: 10, color: "var(--tx2)" }}>
-                Scans files on disk, live processes, or uploaded binaries via SHA-256 and byte-signature inspection.
+              <span style={{ fontSize: 11, color: "var(--tx2)" }}>
+                Scans files on disk, live processes, or uploaded binaries via SHA-256, heuristics, and byte-signature inspection.
               </span>
             </div>
 
             {/* Custom Target / Script / Directory Scanner */}
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto auto", gap: 8, marginTop: 4 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto auto", gap: 8, alignItems: "center" }}>
               <input
                 className="challenge-input"
-                style={{ fontSize: 11, padding: "5px 8px" }}
                 value={targetPath}
                 onChange={(e) => setTargetPath(e.target.value)}
                 placeholder="File or directory path (e.g. /tmp/aegis_guard_data, /bin/sh)..."
               />
               <input
                 className="challenge-input"
-                style={{ fontSize: 11, padding: "5px 8px" }}
                 value={targetContent}
                 onChange={(e) => setTargetContent(e.target.value)}
                 placeholder="Payload string / command to inspect (or paste script snippet)..."
               />
               <button
+                type="button"
                 className="action-btn"
                 onClick={() => scanTarget(targetPath, targetContent)}
                 disabled={avScanning || (!targetPath && !targetContent)}
-                style={{ height: 28, padding: "0 14px" }}
               >
-                {avScanning ? "SCANNING…" : "SCAN FILE"}
+                {avScanning ? "Scanning…" : "Scan File"}
               </button>
               <button
+                type="button"
                 className="sm-btn sm-btn--active"
                 onClick={() => scanDirectory(targetPath || "/tmp/aegis_guard_data")}
                 disabled={avScanning}
-                style={{ height: 28, padding: "0 12px", fontWeight: 700 }}
                 title="Recursively scan all files inside the specified directory"
               >
-                SCAN DIR
+                Scan Dir
               </button>
             </div>
           </div>
 
           {/* Main AV View: Split between Scan Results and Signatures Database */}
-          <div style={{ flex: 1, display: "grid", gridTemplateColumns: "1fr 420px", overflow: "hidden" }}>
+          <div className="forensics-split">
             {/* Left: Malware Detection & Quarantine Results OR Whitelisted User Apps */}
             <div style={{ display: "flex", flexDirection: "column", borderRight: "1px solid var(--border)", overflow: "hidden" }}>
               <div
@@ -513,33 +552,30 @@ export default function ForensicsPanel() {
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  padding: "6px 14px",
+                  padding: "7px 14px",
                   background: "var(--bg1)",
                   borderBottom: "1px solid var(--border)",
-                  fontSize: 9,
-                  color: "var(--tx2)",
-                  fontWeight: 700,
-                  letterSpacing: "0.08em",
                 }}
               >
                 <div style={{ display: "flex", gap: 6 }}>
                   <button
-                    className={`sm-btn ${avSubTab === "scans" ? "sm-btn--active" : ""}`}
+                    type="button"
+                    className={`sm-btn sm-btn--compact ${avSubTab === "scans" ? "sm-btn--active" : ""}`}
                     onClick={() => setAvSubTab("scans")}
-                    style={{ fontSize: 9 }}
                   >
-                    THREAT SCANS ({malwareResults.length})
+                    Threat Scans ({malwareResults.length})
                   </button>
                   <button
-                    className={`sm-btn ${avSubTab === "whitelist" ? "sm-btn--active" : ""}`}
+                    type="button"
+                    className={`sm-btn sm-btn--compact ${avSubTab === "whitelist" ? "sm-btn--active" : ""}`}
                     onClick={() => setAvSubTab("whitelist")}
-                    style={{ fontSize: 9, color: "var(--teall)", borderColor: avSubTab === "whitelist" ? "var(--teal)" : undefined }}
+                    style={{ color: "var(--teall)", borderColor: avSubTab === "whitelist" ? "var(--teal)" : undefined }}
                   >
-                    USER APPS SAFEGUARD ({whitelistedApps.length})
+                    User Apps Safeguard ({whitelistedApps.length})
                   </button>
                 </div>
-                <button className="sm-btn" onClick={loadAvData} style={{ fontSize: 8 }}>
-                  REFRESH
+                <button type="button" className="sm-btn sm-btn--compact" onClick={loadAvData}>
+                  Refresh
                 </button>
               </div>
 
@@ -581,20 +617,21 @@ export default function ForensicsPanel() {
                         <div style={{ display: "flex", flexDirection: "column", gap: 3, flex: 1, overflow: "hidden" }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <span style={{ fontSize: 11, fontWeight: 700, color: "var(--tx0)" }}>{uapp.name}</span>
-                            <span style={{ fontSize: 8, padding: "1px 5px", background: "rgba(13,148,136,0.2)", color: "var(--teall)", borderRadius: 2, fontWeight: 700 }}>
+                            <span style={{ fontSize: 10, padding: "2px 6px", background: "rgba(13,148,136,0.2)", color: "var(--teall)", borderRadius: 4, fontWeight: 700 }}>
                               PROTECTED
                             </span>
                           </div>
-                          <div style={{ fontSize: 10, color: "var(--tx2)", fontFamily: "var(--mono)" }}>{uapp.path}</div>
-                          {uapp.note && <div style={{ fontSize: 10, color: "var(--tx1)" }}>{uapp.note}</div>}
+                          <div style={{ fontSize: 10.5, color: "var(--tx2)", fontFamily: "var(--mono)" }}>{uapp.path}</div>
+                          {uapp.note && <div style={{ fontSize: 10.5, color: "var(--tx1)" }}>{uapp.note}</div>}
                           {uapp.sha256 && (
-                            <div style={{ fontSize: 9, color: "var(--tx2)", fontFamily: "var(--mono)" }}>SHA-256: {uapp.sha256.slice(0, 24)}...</div>
+                            <div style={{ fontSize: 10, color: "var(--tx2)", fontFamily: "var(--mono)" }}>SHA-256: {uapp.sha256.slice(0, 24)}...</div>
                           )}
                         </div>
                         <button
-                          className="sm-btn"
+                          type="button"
+                          className="sm-btn sm-btn--compact"
                           onClick={() => handleRemoveWhitelist(uapp.path)}
-                          style={{ borderColor: "var(--red)", color: "var(--redl)", fontSize: 9 }}
+                          style={{ borderColor: "var(--red)", color: "var(--redl)" }}
                         >
                           Remove Protection
                         </button>
@@ -607,7 +644,7 @@ export default function ForensicsPanel() {
                   {malwareResults.length === 0 ? (
                     <div className="empty-state">
                       <span>NO MALWARE SCANS CONDUCTED YET</span>
-                      <span style={{ fontSize: 10 }}>
+                      <span style={{ fontSize: 11 }}>
                         Run Quick System AV Scan or enter a file/directory path above to inspect host artifacts.
                       </span>
                     </div>
@@ -618,14 +655,12 @@ export default function ForensicsPanel() {
                         <div
                           key={mr.id}
                           style={{
-                            borderBottom: "1px solid rgba(37,37,50,.55)",
+                            borderBottom: "1px solid var(--border-dim)",
                             borderLeft: `3px solid ${
                               mr.status === "infected"
                                 ? "var(--red)"
                                 : mr.status === "suspicious"
                                 ? "var(--amber)"
-                                : mr.status === "user_whitelisted"
-                                ? "var(--teal)"
                                 : "var(--teal)"
                             }`,
                             background: isExpanded ? "var(--bg3)" : "transparent",
@@ -636,85 +671,98 @@ export default function ForensicsPanel() {
                             style={{
                               display: "flex",
                               alignItems: "center",
-                              gap: 10,
-                              padding: "7px 12px",
-                              cursor: "pointer",
+                              gap: 8,
+                              paddingRight: 10,
                             }}
-                            onClick={() => setExpandedResultId(isExpanded ? null : mr.id)}
                           >
-                            <span
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
                               style={{
-                                fontSize: 8,
-                                fontWeight: 700,
-                                padding: "2px 6px",
-                                borderRadius: 2,
-                                background:
-                                  mr.status === "infected"
-                                    ? "rgba(220,38,38,.2)"
-                                    : mr.status === "suspicious"
-                                    ? "rgba(217,119,6,.2)"
-                                    : "rgba(13,148,136,.2)",
-                                color:
-                                  mr.status === "infected"
-                                    ? "var(--redl)"
-                                    : mr.status === "suspicious"
-                                    ? "var(--amberl)"
-                                    : "var(--teall)",
-                                border: "1px solid currentColor",
-                                letterSpacing: "0.04em",
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 10,
+                                padding: "8px 12px",
+                                flex: 1,
+                                minWidth: 0,
+                                textAlign: "left",
                               }}
+                              onClick={() => setExpandedResultId(isExpanded ? null : mr.id)}
                             >
-                              {mr.status.toUpperCase()}
-                            </span>
-
-                            <span style={{ fontSize: 11, fontWeight: 600, color: "var(--tx0)", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {mr.malware_name ? `${mr.malware_name} [${mr.family}]` : mr.target_path}
-                            </span>
-
-                            {mr.user_verdict === "trusted_user_app" && (
-                              <span style={{ fontSize: 8, color: "var(--teall)", fontWeight: 700 }}>
-                                SAFEGUARDED
-                              </span>
-                            )}
-
-                            {mr.sandbox_jail_id && (
-                              <span style={{ fontSize: 8, color: "var(--purplel)", fontWeight: 700 }}>
-                                ISOLATED
-                              </span>
-                            )}
-
-                            <span
-                              style={{
-                                fontSize: 8,
-                                fontFamily: "var(--mono)",
-                                padding: "1px 5px",
-                                borderRadius: 2,
-                                background: "var(--bg1)",
-                                color: "var(--tx1)",
-                                border: "1px solid var(--border)",
-                              }}
-                            >
-                              {mr.rule_matched}
-                            </span>
-
-                            {mr.quarantined ? (
-                              <span style={{ fontSize: 8, color: "var(--amberl)", fontWeight: 700 }}>
-                                QUARANTINED
-                              </span>
-                            ) : mr.status === "infected" ? (
-                              <button
-                                className="sm-btn"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleQuarantineAction(mr.id, "quarantine");
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  fontFamily: "var(--mono)",
+                                  padding: "2px 6px",
+                                  borderRadius: 4,
+                                  background:
+                                    mr.status === "infected"
+                                      ? "rgba(220,38,38,.2)"
+                                      : mr.status === "suspicious"
+                                      ? "rgba(217,119,6,.2)"
+                                      : "rgba(13,148,136,.2)",
+                                  color:
+                                    mr.status === "infected"
+                                      ? "var(--redl)"
+                                      : mr.status === "suspicious"
+                                      ? "var(--amberl)"
+                                      : "var(--teall)",
+                                  border: "1px solid currentColor",
                                 }}
-                                style={{ borderColor: "var(--amber)", color: "var(--amberl)", fontSize: 8 }}
                               >
-                                QUARANTINE
-                              </button>
-                            ) : null}
+                                {mr.status.toUpperCase()}
+                              </span>
 
-                            <span style={{ fontSize: 9, color: "var(--tx2)" }}>{isExpanded ? "▲" : "▼"}</span>
+                              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--tx0)", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {mr.malware_name ? `${mr.malware_name} [${mr.family}]` : mr.target_path}
+                              </span>
+
+                              {mr.user_verdict === "trusted_user_app" && (
+                                <span style={{ fontSize: 10, color: "var(--teall)", fontWeight: 700 }}>
+                                  SAFEGUARDED
+                                </span>
+                              )}
+
+                              {mr.sandbox_jail_id && (
+                                <span style={{ fontSize: 10, color: "var(--purplel)", fontWeight: 700 }}>
+                                  ISOLATED
+                                </span>
+                              )}
+
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontFamily: "var(--mono)",
+                                  padding: "2px 6px",
+                                  borderRadius: 4,
+                                  background: "var(--bg1)",
+                                  color: "var(--tx1)",
+                                  border: "1px solid var(--border)",
+                                }}
+                              >
+                                {mr.rule_matched}
+                              </span>
+
+                              {mr.quarantined && (
+                                <span style={{ fontSize: 10, color: "var(--amberl)", fontWeight: 700 }}>
+                                  QUARANTINED
+                                </span>
+                              )}
+
+                              <span style={{ fontSize: 10, color: "var(--tx2)" }}>{isExpanded ? "▲" : "▼"}</span>
+                            </button>
+
+                            {!mr.quarantined && mr.status === "infected" && (
+                              <button
+                                type="button"
+                                className="sm-btn sm-btn--compact"
+                                onClick={() => handleQuarantineAction(mr.id, "quarantine")}
+                                style={{ borderColor: "var(--amber)", color: "var(--amberl)" }}
+                              >
+                                Quarantine
+                              </button>
+                            )}
                           </div>
 
                           {/* Suspicious User Program Triage Prompt */}
@@ -728,32 +776,26 @@ export default function ForensicsPanel() {
                               </div>
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                                 <button
-                                  className="sm-btn"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleTrustUserApp(mr.id, mr.target_path, mr.malware_name);
-                                  }}
-                                  style={{ borderColor: "var(--teal)", color: "var(--teall)", fontSize: 9, fontWeight: 700 }}
+                                  type="button"
+                                  className="sm-btn sm-btn--compact"
+                                  onClick={() => handleTrustUserApp(mr.id, mr.target_path, mr.malware_name)}
+                                  style={{ borderColor: "var(--teal)", color: "var(--teall)", fontSize: 10, fontWeight: 700 }}
                                 >
                                   Trust &amp; Safeguard (Whitelist)
                                 </button>
                                 <button
-                                  className="sm-btn"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleSendToSandbox(mr.id);
-                                  }}
-                                  style={{ borderColor: "var(--purple)", color: "var(--purplel)", fontSize: 9, fontWeight: 700 }}
+                                  type="button"
+                                  className="sm-btn sm-btn--compact"
+                                  onClick={() => handleSendToSandbox(mr.id)}
+                                  style={{ borderColor: "var(--purple)", color: "var(--purplel)", fontSize: 10, fontWeight: 700 }}
                                 >
                                   Isolate in Sandbox
                                 </button>
                                 <button
-                                  className="sm-btn"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleConfirmMalware(mr.id);
-                                  }}
-                                  style={{ borderColor: "var(--red)", color: "var(--redl)", fontSize: 9, fontWeight: 700 }}
+                                  type="button"
+                                  className="sm-btn sm-btn--compact"
+                                  onClick={() => handleConfirmMalware(mr.id)}
+                                  style={{ borderColor: "var(--red)", color: "var(--redl)", fontSize: 10, fontWeight: 700 }}
                                 >
                                   Confirm Threat &amp; Quarantine
                                 </button>
@@ -797,9 +839,9 @@ export default function ForensicsPanel() {
                                   <code className="meta-code meta-code--muted">{mr.sha256}</code>
                                 </div>
                               )}
-                              {mr.indicators && mr.indicators.length > 0 && (
+                                {mr.indicators && mr.indicators.length > 0 && (
                                 <div style={{ marginTop: 3 }}>
-                                  <span style={{ color: "var(--tx2)", fontSize: 9, fontWeight: 700 }}>
+                                  <span style={{ color: "var(--tx2)", fontSize: 10, fontWeight: 700 }}>
                                     MATCHED INDICATORS:
                                   </span>
                                   <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 2 }}>
@@ -807,7 +849,7 @@ export default function ForensicsPanel() {
                                       <span
                                         key={iidx}
                                         style={{
-                                          fontSize: 9,
+                                          fontSize: 10,
                                           fontFamily: "var(--mono)",
                                           padding: "1px 5px",
                                           borderRadius: 2,
@@ -826,42 +868,47 @@ export default function ForensicsPanel() {
                               <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
                                 {mr.quarantined ? (
                                   <button
-                                    className="sm-btn"
+                                    type="button"
+                                    className="sm-btn sm-btn--compact"
                                     onClick={() => handleQuarantineAction(mr.id, "restore")}
-                                    style={{ borderColor: "var(--teal)", color: "var(--teall)", fontSize: 9 }}
+                                    style={{ borderColor: "var(--teal)", color: "var(--teall)", fontSize: 10 }}
                                   >
                                     RESTORE FROM QUARANTINE
                                   </button>
                                 ) : (
                                   <button
-                                    className="sm-btn"
+                                    type="button"
+                                    className="sm-btn sm-btn--compact"
                                     onClick={() => handleQuarantineAction(mr.id, "quarantine")}
-                                    style={{ borderColor: "var(--amber)", color: "var(--amberl)", fontSize: 9 }}
+                                    style={{ borderColor: "var(--amber)", color: "var(--amberl)", fontSize: 10 }}
                                   >
                                     MOVE TO QUARANTINE
                                   </button>
                                 )}
 
                                 <button
-                                  className="sm-btn"
+                                  type="button"
+                                  className="sm-btn sm-btn--compact"
                                   onClick={() => handleTrustUserApp(mr.id, mr.target_path, mr.malware_name)}
-                                  style={{ borderColor: "var(--teal)", color: "var(--teall)", fontSize: 9 }}
+                                  style={{ borderColor: "var(--teal)", color: "var(--teall)", fontSize: 10 }}
                                 >
                                   SAFEGUARD USER APP
                                 </button>
 
                                 <button
-                                  className="sm-btn"
+                                  type="button"
+                                  className="sm-btn sm-btn--compact"
                                   onClick={() => handleSendToSandbox(mr.id)}
-                                  style={{ borderColor: "var(--purple)", color: "var(--purplel)", fontSize: 9 }}
+                                  style={{ borderColor: "var(--purple)", color: "var(--purplel)", fontSize: 10 }}
                                 >
                                   ISOLATE IN SANDBOX
                                 </button>
 
                                 <button
-                                  className="sm-btn"
+                                  type="button"
+                                  className="sm-btn sm-btn--compact"
                                   onClick={() => handleQuarantineAction(mr.id, "delete")}
-                                  style={{ borderColor: "var(--red)", color: "var(--redl)", fontSize: 9 }}
+                                  style={{ borderColor: "var(--red)", color: "var(--redl)", fontSize: 10 }}
                                 >
                                   DELETE RECORD
                                 </button>
@@ -883,69 +930,60 @@ export default function ForensicsPanel() {
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  padding: "6px 12px",
+                  padding: "7px 12px",
                   background: "var(--bg1)",
                   borderBottom: "1px solid var(--border)",
-                  gap: 6,
+                  gap: 8,
                 }}
               >
-                <span style={{ fontSize: 9, color: "var(--tx2)", fontWeight: 700, letterSpacing: "0.08em" }}>
-                  SIGNATURE DATABASE ({filteredSignatures.length})
+                <span style={{ fontSize: 10.5, color: "var(--tx2)", fontWeight: 700, letterSpacing: "0.06em" }}>
+                  SIGNATURES ({filteredSignatures.length})
                 </span>
 
-                <select
-                  className="filter-select"
+                <CustomSelect
+                  id="select-sig-family"
+                  ariaLabel="Filter signature families"
+                  compact
+                  align="right"
                   value={sigFilter}
-                  onChange={(e) => setSigFilter(e.target.value)}
-                  style={{ fontSize: 8 }}
-                >
-                  <option value="all">ALL FAMILIES</option>
-                  <option value="TestSample">TEST SAMPLE</option>
-                  <option value="Packer">PACKER</option>
-                  <option value="CoinMiner">COINMINER</option>
-                  <option value="WebShell">WEBSHELL</option>
-                  <option value="Ransomware">RANSOMWARE</option>
-                  <option value="Rootkit">ROOTKIT</option>
-                  <option value="Backdoor">BACKDOOR</option>
-                  <option value="Botnet">BOTNET</option>
-                  <option value="InfoStealer">INFOSTEALER</option>
-                  <option value="Exploit">EXPLOIT</option>
-                  <option value="Trojan">TROJAN</option>
-                </select>
+                  options={SIG_FAMILY_OPTIONS}
+                  onChange={setSigFilter}
+                />
               </div>
 
-              <div style={{ padding: "6px 10px", background: "var(--bg2)", borderBottom: "1px solid var(--border)" }}>
+              <div style={{ padding: "8px 10px", background: "var(--bg2)", borderBottom: "1px solid var(--border)" }}>
                 <input
                   className="search-input"
-                  style={{ width: "100%", fontSize: 9 }}
+                  style={{ width: "100%" }}
                   placeholder="Filter signatures by name, rule, or indicator…"
                   value={sigSearch}
                   onChange={(e) => setSigSearch(e.target.value)}
                 />
               </div>
 
-              <div style={{ flex: 1, overflowY: "auto", padding: "6px 10px", display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ flex: 1, overflowY: "auto", padding: "8px 10px", display: "flex", flexDirection: "column", gap: 6 }}>
                 {filteredSignatures.map((sig) => (
                   <div
                     key={sig.id}
                     style={{
-                      padding: "8px 10px",
+                      padding: "9px 11px",
                       background: "var(--bg3)",
                       border: "1px solid var(--border)",
-                      borderRadius: 4,
+                      borderRadius: 6,
                       display: "flex",
                       flexDirection: "column",
                       gap: 4,
                     }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                      <span style={{ fontSize: 10, fontWeight: 700, color: "var(--tx0)" }}>{sig.name}</span>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--tx0)" }}>{sig.name}</span>
                       <span
                         style={{
-                          fontSize: 8,
+                          fontSize: 10,
                           fontWeight: 700,
-                          padding: "1px 5px",
-                          borderRadius: 2,
+                          fontFamily: "var(--mono)",
+                          padding: "2px 6px",
+                          borderRadius: 4,
                           background:
                             sig.family === "CoinMiner"
                               ? "rgba(217,119,6,.2)"
@@ -964,12 +1002,12 @@ export default function ForensicsPanel() {
                       </span>
                     </div>
 
-                    <div style={{ fontSize: 9, color: "var(--tx2)", lineHeight: 1.4 }}>{sig.description}</div>
+                    <div style={{ fontSize: 10.5, color: "var(--tx2)", lineHeight: 1.4 }}>{sig.description}</div>
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 10 }}>
                       <span style={{ fontFamily: "var(--mono)", color: "var(--teall)" }}>{sig.rule_code}</span>
                       <span style={{ color: "var(--tx2)" }}>·</span>
-                      <span style={{ color: "var(--tx1)" }}>PLATFORM: {sig.target_platform}</span>
+                      <span style={{ color: "var(--tx1)" }}>{sig.target_platform}</span>
                       {sig.mitre_technique && (
                         <>
                           <span style={{ color: "var(--tx2)" }}>·</span>
@@ -990,7 +1028,8 @@ export default function ForensicsPanel() {
         <>
           {!scanning && !summary && !error && (
             <div style={{ flex: 1, display: "flex", flexDirection: "column", padding: "16px 20px", overflowY: "auto" }}>
-              <div
+              <button
+                type="button"
                 className={`drop-zone ${dragOver ? "drop-zone--active" : ""}`}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1005,21 +1044,22 @@ export default function ForensicsPanel() {
                 }}
                 onClick={() => inputRef.current?.click()}
               >
-                <div className="drop-icon-box">⊕</div>
-                <div className="drop-title">DROP FILE HERE OR CLICK TO SELECT</div>
-                <div className="drop-sub">
+                <span className="drop-icon-box">⊕</span>
+                <span className="drop-title">DROP FILE HERE OR CLICK TO SELECT</span>
+                <span className="drop-sub">
                   Shannon entropy calculation measures information density. Encrypted ransomware payloads, packed ELF/PE droppers, and encrypted memory blobs score &gt;7.5 bits/byte.
-                </div>
-                <div className="drop-sub drop-passive">PASSIVE CLIENT-SIDE & ENDPOINT ANALYSIS ONLY · NO MODIFICATION</div>
-              </div>
+                </span>
+                <span className="drop-sub drop-passive">PASSIVE CLIENT-SIDE &amp; ENDPOINT ANALYSIS ONLY · NO MODIFICATION</span>
+              </button>
 
               {/* Quick Preset Scans */}
               <div style={{ marginTop: 12, borderTop: "1px solid var(--border)", paddingTop: 14 }}>
-                <div style={{ fontSize: 9, color: "var(--tx2)", letterSpacing: ".08em", marginBottom: 8 }}>
-                  QUICK TARGET SAMPLES & SYSTEM PATH INSPECTOR:
+                <div style={{ fontSize: 10, color: "var(--tx2)", letterSpacing: ".08em", marginBottom: 8 }}>
+                  QUICK TARGET SAMPLES &amp; SYSTEM PATH INSPECTOR:
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                   <button
+                    type="button"
                     className="sm-btn"
                     style={{ borderColor: "var(--purple)", color: "var(--vl)" }}
                     onClick={() => runScan("/app/applet")}
@@ -1027,6 +1067,7 @@ export default function ForensicsPanel() {
                     ⊕ Scan Workspace (/app/applet)
                   </button>
                   <button
+                    type="button"
                     className="sm-btn"
                     style={{ borderColor: "var(--teal)", color: "var(--teall)" }}
                     onClick={() => runScan("/etc/os-release")}
@@ -1043,6 +1084,7 @@ export default function ForensicsPanel() {
                       onKeyDown={(e) => e.key === "Enter" && customPath && runScan(customPath)}
                     />
                     <button
+                      type="button"
                       className="sm-btn sm-btn--active"
                       disabled={!customPath}
                       onClick={() => customPath && runScan(customPath)}
@@ -1065,7 +1107,15 @@ export default function ForensicsPanel() {
           {error && (
             <div className="empty-state" style={{ color: "var(--redl)" }}>
               <span className="empty-icon" style={{ color: "var(--red)" }}>✕</span>
-              {error}
+              <span>{error}</span>
+              <button
+                type="button"
+                className="sm-btn"
+                onClick={() => setError(null)}
+                style={{ marginTop: 8 }}
+              >
+                Try Another Path
+              </button>
             </div>
           )}
 
@@ -1076,8 +1126,8 @@ export default function ForensicsPanel() {
                   display: "flex",
                   alignItems: "center",
                   gap: 10,
-                  padding: "4px 14px",
-                  fontSize: 9,
+                  padding: "6px 14px",
+                  fontSize: 10,
                   color: "var(--tx2)",
                   letterSpacing: ".08em",
                   textTransform: "uppercase",

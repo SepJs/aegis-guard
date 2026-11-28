@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from "react";
 import { invoke } from "../lib/ipc/core";
 import { useProcessStore } from "../store/processStore";
+import CustomSelect, { type SelectOption } from "./CustomSelect";
 import type { TelemetryEvent } from "../types";
 
 type SeverityFilter = "all" | "critical" | "high" | "warning" | "info";
@@ -45,6 +46,7 @@ export default function TelemetryLogPanel() {
   const [evalUid, setEvalUid] = useState("1000");
   const [evalDestination, setEvalDestination] = useState("registry.npmjs.org");
   const [evalResult, setEvalResult] = useState<any | null>(null);
+  const [evalError, setEvalError] = useState<string | null>(null);
   const [evaluating, setEvaluating] = useState(false);
 
   // Sync latest telemetry buffer from backend IPC
@@ -60,6 +62,7 @@ export default function TelemetryLogPanel() {
 
   const runEvaluator = async () => {
     setEvaluating(true);
+    setEvalError(null);
     try {
       const res = await invoke<any>("evaluate_command", {
         process_name: evalProcess.trim(),
@@ -69,8 +72,8 @@ export default function TelemetryLogPanel() {
         destination: evalDestination.trim(),
       });
       setEvalResult(res);
-    } catch (err) {
-      console.error("Evaluation failed:", err);
+    } catch (err: any) {
+      setEvalError(String(err?.message || err));
     } finally {
       setEvaluating(false);
     }
@@ -100,7 +103,7 @@ export default function TelemetryLogPanel() {
         const matchesName = ev.process.toLowerCase().includes(q);
         const matchesParent = ev.parent.toLowerCase().includes(q);
         const matchesDetail = ev.detail.toLowerCase().includes(q);
-        const matchesMitre = (ev.mitre || "").toLowerCase().includes(q);
+        const matchesMitre = (ev.mitre_technique || ev.mitre || "").toLowerCase().includes(q);
         const matchesRule = (ev.rule || "").toLowerCase().includes(q);
         const matchesCmd = (ev.cmdline || []).join(" ").toLowerCase().includes(q);
         return matchesName || matchesParent || matchesDetail || matchesMitre || matchesRule || matchesCmd;
@@ -320,6 +323,8 @@ export default function TelemetryLogPanel() {
             </div>
           </div>
 
+          {evalError && <div style={{ fontSize: 11, color: "var(--redl)" }}>⚠ {evalError}</div>}
+
           {/* Evaluation Outcome */}
           {evalResult && (
             <div
@@ -525,10 +530,11 @@ export default function TelemetryLogPanel() {
 
       {/* Filter Tabs & Severity Priority Bar */}
       <div className="cat-tabs" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-        <div style={{ display: "flex", gap: 2, alignItems: "center" }}>
+        <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
           {(["all", "alert", "monitored", "suppressed", "clean"] as const).map((v) => (
-            <div
+            <button
               key={v}
+              type="button"
               className={`cat-tab ${verdictFilter === v ? "cat-tab--active" : ""}`}
               onClick={() => setVerdictFilter(v)}
             >
@@ -536,7 +542,7 @@ export default function TelemetryLogPanel() {
               <span className="cat-tab-count">
                 {v === "all" ? telemetry.length : telemetry.filter((t) => t.verdict === v).length}
               </span>
-            </div>
+            </button>
           ))}
         </div>
 
@@ -545,69 +551,69 @@ export default function TelemetryLogPanel() {
           <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
             <button
               type="button"
-              className={`sm-btn ${severityFilter === "critical" ? "sm-btn--active" : ""}`}
+              className={`sm-btn sm-btn--compact ${severityFilter === "critical" ? "sm-btn--active" : ""}`}
               onClick={() => setSeverityFilter(severityFilter === "critical" ? "all" : "critical")}
-              style={{ fontSize: 8, padding: "2px 6px", color: "var(--redl)", borderColor: "rgba(220,38,38,0.45)" }}
+              style={{ color: "var(--redl)", borderColor: "rgba(220,38,38,0.45)" }}
               title="Filter P1 Critical Threats (Score >= 90)"
             >
-              P1 CRITICAL: {severityCounts.critical}
+              P1 CRIT: {severityCounts.critical}
             </button>
             <button
               type="button"
-              className={`sm-btn ${severityFilter === "high" ? "sm-btn--active" : ""}`}
+              className={`sm-btn sm-btn--compact ${severityFilter === "high" ? "sm-btn--active" : ""}`}
               onClick={() => setSeverityFilter(severityFilter === "high" ? "all" : "high")}
-              style={{ fontSize: 8, padding: "2px 6px", color: "#fb923c", borderColor: "rgba(234,88,12,0.45)" }}
+              style={{ color: "var(--orangel)", borderColor: "rgba(234,88,12,0.45)" }}
               title="Filter P2 High Alerts (Score 70-89)"
             >
               P2 HIGH: {severityCounts.high}
             </button>
             <button
               type="button"
-              className={`sm-btn ${severityFilter === "warning" ? "sm-btn--active" : ""}`}
+              className={`sm-btn sm-btn--compact ${severityFilter === "warning" ? "sm-btn--active" : ""}`}
               onClick={() => setSeverityFilter(severityFilter === "warning" ? "all" : "warning")}
-              style={{ fontSize: 8, padding: "2px 6px", color: "var(--amberl)", borderColor: "rgba(217,119,6,0.45)" }}
+              style={{ color: "var(--amberl)", borderColor: "rgba(217,119,6,0.45)" }}
               title="Filter P3 Medium Warnings (Score 35-69)"
             >
               P3 WARN: {severityCounts.warning}
             </button>
             <button
               type="button"
-              className={`sm-btn ${severityFilter === "info" ? "sm-btn--active" : ""}`}
+              className={`sm-btn sm-btn--compact ${severityFilter === "info" ? "sm-btn--active" : ""}`}
               onClick={() => setSeverityFilter(severityFilter === "info" ? "all" : "info")}
-              style={{ fontSize: 8, padding: "2px 6px", color: "var(--teall)", borderColor: "rgba(13,148,136,0.45)" }}
+              style={{ color: "var(--teall)", borderColor: "rgba(13,148,136,0.45)" }}
               title="Filter P4 Informational / Clean Events"
             >
               P4 INFO: {severityCounts.info}
             </button>
           </div>
 
-          {/* Severity Filtering Dropdown */}
-          <label htmlFor="telemetry-severity-filter" style={{ fontSize: 9, color: "var(--tx2)", letterSpacing: "0.06em" }}>
-            SEVERITY:
-          </label>
-          <select
+          <CustomSelect<SeverityFilter>
             id="telemetry-severity-filter"
-            aria-label="Filter telemetry logs by severity level"
-            className="filter-select"
+            ariaLabel="Filter telemetry logs by severity level"
+            compact
+            align="right"
+            prefixLabel="Severity"
             value={severityFilter}
-            onChange={(e) => setSeverityFilter(e.target.value as SeverityFilter)}
-          >
-            <option value="all">All Severities ({severityCounts.total})</option>
-            <option value="critical">Critical P1 ({severityCounts.critical})</option>
-            <option value="high">High P2 ({severityCounts.high})</option>
-            <option value="warning">Warning P3 ({severityCounts.warning})</option>
-            <option value="info">Info P4 ({severityCounts.info})</option>
-          </select>
+            options={
+              [
+                { value: "all", label: `All (${severityCounts.total})` },
+                { value: "critical", label: `Critical P1 (${severityCounts.critical})` },
+                { value: "high", label: `High P2 (${severityCounts.high})` },
+                { value: "warning", label: `Warning P3 (${severityCounts.warning})` },
+                { value: "info", label: `Info P4 (${severityCounts.info})` },
+              ] as SelectOption<SeverityFilter>[]
+            }
+            onChange={setSeverityFilter}
+          />
 
           {/* Priority Queue vs Chronological Order */}
           <button
             type="button"
-            className={`sm-btn ${sortMode === "priority" ? "sm-btn--active" : ""}`}
+            className={`sm-btn sm-btn--compact ${sortMode === "priority" ? "sm-btn--active" : ""}`}
             onClick={() => setSortMode((m) => (m === "priority" ? "newest" : "priority"))}
-            style={{ fontSize: 8, padding: "3px 8px" }}
-            title="Toggle between Security Priority Queue (P1 Critical -> P2 High -> P3 Warning -> P4 Info) and Chronological order"
+            title="Toggle between Security Priority Queue and Chronological order"
           >
-            {sortMode === "priority" ? "⇅ PRIORITY QUEUE" : "🕒 NEWEST FIRST"}
+            {sortMode === "priority" ? "⇅ Priority Queue" : "Newest First"}
           </button>
         </div>
       </div>
@@ -695,13 +701,16 @@ export default function TelemetryLogPanel() {
                       : "2px solid transparent",
                 }}
               >
-                <div
+                <button
+                  type="button"
+                  aria-expanded={isExpanded}
                   style={{
+                    width: "100%",
+                    textAlign: "left",
                     display: "grid",
                     gridTemplateColumns: "68px 72px 110px 175px 96px 86px 1fr 24px",
                     padding: "7px 14px",
                     alignItems: "center",
-                    cursor: "pointer",
                     gap: 6,
                   }}
                   onClick={() => setExpandedId(isExpanded ? null : ev.id)}
@@ -711,14 +720,14 @@ export default function TelemetryLogPanel() {
                   <div>
                     <span
                       style={{
-                        fontSize: 8,
+                        fontSize: 10,
                         fontWeight: 700,
-                        padding: "1px 5px",
-                        borderRadius: 2,
+                        fontFamily: "var(--mono)",
+                        padding: "2px 6px",
+                        borderRadius: 4,
                         background: priMeta.bg,
                         color: priMeta.color,
                         border: `1px solid ${priMeta.border}`,
-                        letterSpacing: "0.04em",
                       }}
                     >
                       {priMeta.label}
@@ -727,15 +736,15 @@ export default function TelemetryLogPanel() {
 
                   <span
                     style={{
-                      fontSize: 8,
+                      fontSize: 10,
                       fontWeight: 700,
-                      padding: "2px 5px",
-                      borderRadius: 2,
+                      fontFamily: "var(--mono)",
+                      padding: "2px 6px",
+                      borderRadius: 4,
                       background: "var(--bg4)",
                       color: "var(--tx1)",
                       border: "1px solid var(--border)",
                       textAlign: "center",
-                      letterSpacing: "0.05em",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
                       whiteSpace: "nowrap",
@@ -746,7 +755,7 @@ export default function TelemetryLogPanel() {
 
                   <span
                     style={{
-                      fontSize: 10,
+                      fontSize: 11,
                       color: "var(--tx0)",
                       whiteSpace: "nowrap",
                       overflow: "hidden",
@@ -754,7 +763,7 @@ export default function TelemetryLogPanel() {
                     }}
                   >
                     <span style={{ color: "var(--tx2)" }}>{ev.parent}</span> ➔ <strong>{ev.process}</strong>
-                    <span style={{ fontSize: 9, color: "var(--tx2)", marginLeft: 4 }}>[{ev.pid}]</span>
+                    <span style={{ fontSize: 10, color: "var(--tx2)", marginLeft: 4 }}>[{ev.pid}]</span>
                   </span>
 
                   {/* Risk Score Meter */}
@@ -785,13 +794,14 @@ export default function TelemetryLogPanel() {
                     </div>
                     <span
                       style={{
-                        fontSize: 9,
+                        fontSize: 10.5,
                         fontWeight: 700,
+                        fontFamily: "var(--mono)",
                         color:
                           ev.score >= 90
                             ? "var(--redl)"
                             : ev.score >= 70
-                            ? "#fb923c"
+                            ? "var(--orangel)"
                             : ev.score >= 45
                             ? "var(--amberl)"
                             : "var(--tx2)",
@@ -805,14 +815,14 @@ export default function TelemetryLogPanel() {
                   <div>
                     <span
                       style={{
-                        fontSize: 8,
+                        fontSize: 10,
                         fontWeight: 700,
-                        padding: "1px 6px",
-                        borderRadius: 2,
+                        fontFamily: "var(--mono)",
+                        padding: "2px 6px",
+                        borderRadius: 4,
                         background: verdictBg,
                         color: verdictColor,
                         border: `1px solid ${verdictBorder}`,
-                        letterSpacing: "0.04em",
                       }}
                     >
                       {ev.verdict.toUpperCase()}
@@ -834,7 +844,7 @@ export default function TelemetryLogPanel() {
                   <span style={{ fontSize: 10, color: "var(--tx2)", textAlign: "center" }}>
                     {isExpanded ? "▲" : "▼"}
                   </span>
-                </div>
+                </button>
 
                 {/* Expanded Details */}
                 {isExpanded && (
@@ -873,10 +883,13 @@ export default function TelemetryLogPanel() {
                       </div>
                     )}
 
-                    {ev.mitre && (
+                    {(ev.mitre_technique || ev.mitre) && (
                       <div className="meta-row">
                         <span className="meta-label">MITRE TACTIC</span>
-                        <span style={{ fontSize: 10, color: "var(--vl)", fontWeight: 600 }}>{ev.mitre}</span>
+                        <span style={{ fontSize: 10.5, color: "var(--vl)", fontWeight: 600 }}>
+                          {ev.mitre_tactic ? `${ev.mitre_tactic} ➔ ` : ""}
+                          {ev.mitre_technique || ev.mitre}
+                        </span>
                       </div>
                     )}
 

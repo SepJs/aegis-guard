@@ -39,6 +39,7 @@ export default function NetworkObserverPanel() {
   const [subTab, setSubTab] = useState<"connections" | "packet" | "attacks" | "dns" | "config">("connections");
   const [packetSnapshot, setPacketSnapshot] = useState<PacketInspectionSnapshot | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [manualIp, setManualIp] = useState("");
 
   async function loadData() {
@@ -60,8 +61,8 @@ export default function NetworkObserverPanel() {
         setNetMetrics(metrics);
         dispatch({ type: "SET_NET_METRICS", payload: metrics });
       }
-    } catch (err) {
-      console.error("Failed to load network data:", err);
+    } catch (err: any) {
+      setErrorMsg(`Failed to refresh network telemetry: ${err?.message || String(err)}`);
     }
   }
 
@@ -86,7 +87,7 @@ export default function NetworkObserverPanel() {
 
     const unsubAtk = listen<NetworkAttackEvent>("net-attack", (ev) => {
       if (ev.payload) {
-        setAttacks((prev) => [ev.payload, ...prev]);
+        setAttacks((prev) => [ev.payload, ...prev].slice(0, 200));
         setStatusMsg(`SOCKET/ARP ANOMALY DETECTED: ${ev.payload.attack_type} (${ev.payload.source_ip})`);
       }
     });
@@ -98,31 +99,41 @@ export default function NetworkObserverPanel() {
     };
   }, []);
 
-  async function handleBlockIp(ip: string) {
-    if (ip === "*" || ip === "0.0.0.0" || ip === "127.0.0.1") return;
+  async function handleBlockIp(ip: string): Promise<boolean> {
+    const clean = ip.trim();
+    if (!clean) return false;
+    setErrorMsg(null);
+    if (["*", "0.0.0.0", "127.0.0.1", "::", "::1"].includes(clean)) {
+      setErrorMsg(`Refusing to block local/loopback address '${clean}'.`);
+      return false;
+    }
     try {
-      await invoke("block_remote_ip", { ip });
-      setStatusMsg(`Remote endpoint IP ${ip} dropped & null-routed across all network interfaces.`);
+      await invoke("block_remote_ip", { ip: clean });
+      setStatusMsg(`Remote endpoint IP ${clean} added to null-route blocklist.`);
       setTimeout(() => setStatusMsg(null), 4000);
       loadData();
+      return true;
     } catch (err: any) {
-      console.error("Error blocking IP:", err);
+      setErrorMsg(String(err?.message || err));
+      return false;
     }
   }
 
   async function handleUnblockIp(ip: string) {
+    setErrorMsg(null);
     try {
       await invoke("unblock_remote_ip", { ip });
       setStatusMsg(`Firewall restriction lifted: IP ${ip} unblocked.`);
       setTimeout(() => setStatusMsg(null), 4000);
       loadData();
     } catch (err: any) {
-      console.error("Error unblocking IP:", err);
+      setErrorMsg(String(err?.message || err));
     }
   }
 
   async function toggleConfigOption(key: keyof NetworkDefenseConfig) {
     if (typeof config[key] !== "boolean") return;
+    setErrorMsg(null);
     const newConfig = {
       ...config,
       [key]: !config[key],
@@ -132,13 +143,14 @@ export default function NetworkObserverPanel() {
       if (updated) setConfig(updated);
       setStatusMsg(`Network defense policy synchronized.`);
       setTimeout(() => setStatusMsg(null), 3000);
-    } catch (err) {
-      console.error("Config update error:", err);
+    } catch (err: any) {
+      setErrorMsg(`Policy update failed: ${err?.message || String(err)}`);
     }
   }
 
   async function togglePacketInspectorOption(key: keyof PacketInspectorConfig) {
     if (!packetSnapshot || typeof packetSnapshot.config[key] !== "boolean") return;
+    setErrorMsg(null);
     const nextCfg: PacketInspectorConfig = {
       ...packetSnapshot.config,
       [key]: !packetSnapshot.config[key],
@@ -148,8 +160,8 @@ export default function NetworkObserverPanel() {
       setPacketSnapshot((prev) => (prev ? { ...prev, config: updated || nextCfg } : prev));
       setStatusMsg(`Packet inspector policy updated (${key}).`);
       setTimeout(() => setStatusMsg(null), 3000);
-    } catch (err) {
-      console.error("Packet inspector config error:", err);
+    } catch (err: any) {
+      setErrorMsg(`Packet inspector update failed: ${err?.message || String(err)}`);
     }
   }
 
@@ -176,81 +188,73 @@ export default function NetworkObserverPanel() {
   return (
     <div className="panel" id="network-observer-panel" style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
       {/* Panel Top Header */}
-      <div className="panel-header" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 16px", borderBottom: "1px solid var(--border)" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <span className="panel-title" style={{ fontWeight: 700, letterSpacing: "0.08em" }}>
-            NETWORK IDS &amp; PACKET INSPECTOR
-          </span>
-          <span
-            className="pstat"
-            style={{
-              background: packetSnapshot?.go_bridge_connected ? "rgba(13,148,136,0.18)" : "rgba(124,58,237,0.14)",
-              color: packetSnapshot?.go_bridge_connected ? "var(--teall)" : "var(--vl)",
-              border: `1px solid ${packetSnapshot?.go_bridge_connected ? "var(--teal)" : "var(--v)"}`,
-              padding: "2px 8px",
-              borderRadius: 4,
-              fontSize: 10,
-            }}
-          >
-            {packetSnapshot?.go_bridge_connected
-              ? "GO PACKET DAEMON :50053"
-              : "LINUX /proc/net/snmp INSPECTOR"}
-          </span>
-          <span className="pstat" style={{ padding: "2px 8px", borderRadius: 4, fontSize: 10, background: "var(--bg1)" }}>
-            {connections.length} SOCKETS ({establishedCount} ESTABLISHED)
-          </span>
-          {packetSnapshot && (
-            <span className="pstat" style={{ padding: "2px 8px", borderRadius: 4, fontSize: 10, background: "var(--bg1)" }}>
-              {packetSnapshot.snmp_counters.segments_per_sec} SEG/S
-            </span>
-          )}
-          {suspiciousCount > 0 && (
-            <span className="pstat" style={{ background: "rgba(225,29,72,0.15)", color: "var(--redl)", border: "1px solid var(--red)", padding: "2px 8px", borderRadius: 4, fontSize: 10 }}>
-              {suspiciousCount} THREATS
-            </span>
-          )}
-        </div>
+      <div className="panel-header">
+        <span className="panel-title">NETWORK IDS &amp; PACKET INSPECTOR</span>
+        <span
+          className="pstat"
+          style={{
+            background: packetSnapshot?.go_bridge_connected ? "rgba(13,148,136,0.16)" : "var(--v2)",
+            color: packetSnapshot?.go_bridge_connected ? "var(--teall)" : "var(--vl)",
+            borderColor: packetSnapshot?.go_bridge_connected ? "var(--teal)" : "var(--vd)",
+          }}
+        >
+          {packetSnapshot?.go_bridge_connected
+            ? "Go Packet Daemon :50053"
+            : "Linux /proc/net/snmp Inspector"}
+        </span>
+        <span className="panel-meta">
+          <strong>{connections.length}</strong> sockets (<strong>{establishedCount}</strong> established)
+          {packetSnapshot ? (
+            <>
+              {" · "}
+              <strong>{packetSnapshot.snmp_counters.segments_per_sec}</strong> seg/s
+            </>
+          ) : null}
+        </span>
+        {suspiciousCount > 0 && (
+          <span className="pstat pstat--warn">{suspiciousCount} THREATS</span>
+        )}
 
-        <div className="toolbar-right" style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <div className="toolbar-right">
           <input
             type="text"
             className="search-input"
             placeholder="Search IP, Port, Process…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            style={{ width: 180, padding: "5px 8px", fontSize: 11, background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 4, color: "var(--tx)" }}
+            style={{ width: 195 }}
           />
           <button
+            type="button"
             className={`sm-btn ${threatOnly ? "sm-btn--active" : ""}`}
             onClick={() => setThreatOnly(!threatOnly)}
-            style={{ fontSize: 11, padding: "5px 10px", borderRadius: 4 }}
           >
-            {threatOnly ? "THREATS ONLY [ON]" : "ALL SOCKETS"}
+            {threatOnly ? "Threats Only" : "All Sockets"}
           </button>
         </div>
       </div>
 
       {/* Real-time /proc/net/dev Network Interface Counters Strip */}
-      <div className="scan-summary-bar" style={{ display: "flex", flexWrap: "wrap", gap: 12, padding: "8px 16px", alignItems: "center", background: "var(--bg1)", borderBottom: "1px solid var(--border)" }}>
-        <div className="sum-pill" style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 10px", background: "var(--bg0)", borderRadius: 4, border: "1px solid var(--border)" }}>
-          <span className="sum-pill-val" style={{ fontSize: 12, fontWeight: 700, color: "var(--teall)" }}>
+      <div className="scan-summary-bar">
+        <div className="sum-pill">
+          <span className="sum-pill-val" style={{ color: "var(--teall)" }}>
             {fmtNetBytes(totalTx)}
           </span>
-          <span className="sum-pill-label" style={{ fontSize: 9, color: "var(--tx2)", textTransform: "uppercase" }}>TOTAL TX (/proc/net/dev)</span>
+          <span className="sum-pill-label">Total TX</span>
         </div>
 
-        <div className="sum-pill" style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 10px", background: "var(--bg0)", borderRadius: 4, border: "1px solid var(--border)" }}>
-          <span className="sum-pill-val" style={{ fontSize: 12, fontWeight: 700, color: "var(--vl)" }}>
+        <div className="sum-pill">
+          <span className="sum-pill-val" style={{ color: "var(--vl)" }}>
             {fmtNetBytes(totalRx)}
           </span>
-          <span className="sum-pill-label" style={{ fontSize: 9, color: "var(--tx2)", textTransform: "uppercase" }}>TOTAL RX (/proc/net/dev)</span>
+          <span className="sum-pill-label">Total RX</span>
         </div>
 
-        <div className="sum-pill" style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 10px", background: "var(--bg0)", borderRadius: 4, border: "1px solid var(--border)" }}>
-          <span className="sum-pill-val" style={{ fontSize: 12, fontWeight: 700, color: attacks.length > 0 ? "var(--redl)" : "var(--tx2)" }}>
+        <div className="sum-pill">
+          <span className="sum-pill-val" style={{ color: attacks.length > 0 ? "var(--redl)" : "var(--tx2)" }}>
             {attacks.length}
           </span>
-          <span className="sum-pill-label" style={{ fontSize: 9, color: "var(--tx2)", textTransform: "uppercase" }}>REAL NETWORK ALERTS</span>
+          <span className="sum-pill-label">Network Alerts</span>
         </div>
 
         {netMetrics?.interfaces && netMetrics.interfaces.length > 0 && (
@@ -259,10 +263,10 @@ export default function NetworkObserverPanel() {
               <span
                 key={iface.iface}
                 style={{
-                  fontSize: 9,
+                  fontSize: 10,
                   fontFamily: "var(--mono)",
-                  padding: "3px 7px",
-                  borderRadius: 3,
+                  padding: "3px 8px",
+                  borderRadius: 4,
                   background: "var(--bg0)",
                   border: "1px solid var(--border)",
                   color: "var(--tx1)",
@@ -275,44 +279,76 @@ export default function NetworkObserverPanel() {
         )}
 
         {/* View switcher */}
-        <div style={{ display: "flex", gap: 4, marginLeft: "auto" }}>
+        <div className="seg-tabs" role="tablist" aria-label="Network views" style={{ marginLeft: "auto" }}>
           <button
-            className={`sm-btn ${subTab === "connections" ? "sm-btn--active" : ""}`}
+            type="button"
+            role="tab"
+            aria-selected={subTab === "connections"}
+            className={`seg-tab ${subTab === "connections" ? "seg-tab--active" : ""}`}
             onClick={() => setSubTab("connections")}
-            style={{ fontSize: 10, padding: "4px 10px", borderRadius: 4 }}
           >
-            SOCKETS ({filteredConns.length})
+            Sockets ({filteredConns.length})
           </button>
           <button
-            className={`sm-btn ${subTab === "packet" ? "sm-btn--active" : ""}`}
+            type="button"
+            role="tab"
+            aria-selected={subTab === "packet"}
+            className={`seg-tab ${subTab === "packet" ? "seg-tab--active" : ""}`}
             onClick={() => setSubTab("packet")}
-            style={{ fontSize: 10, padding: "4px 10px", borderRadius: 4 }}
           >
-            PACKET INSPECTOR ({packetSnapshot?.flow_findings.length ?? 0})
+            Packet Inspector ({packetSnapshot?.flow_findings.length ?? 0})
           </button>
           <button
-            className={`sm-btn ${subTab === "attacks" ? "sm-btn--active" : ""}`}
+            type="button"
+            role="tab"
+            aria-selected={subTab === "attacks"}
+            className={`seg-tab ${subTab === "attacks" ? "seg-tab--active" : ""}`}
             onClick={() => setSubTab("attacks")}
-            style={{ fontSize: 10, padding: "4px 10px", borderRadius: 4 }}
           >
-            ATTACK EVENTS ({attacks.length})
+            Attacks ({attacks.length})
           </button>
           <button
-            className={`sm-btn ${subTab === "dns" ? "sm-btn--active" : ""}`}
+            type="button"
+            role="tab"
+            aria-selected={subTab === "dns"}
+            className={`seg-tab ${subTab === "dns" ? "seg-tab--active" : ""}`}
             onClick={() => setSubTab("dns")}
-            style={{ fontSize: 10, padding: "4px 10px", borderRadius: 4 }}
           >
             DNS ({dnsQueries.length})
           </button>
           <button
-            className={`sm-btn ${subTab === "config" ? "sm-btn--active" : ""}`}
+            type="button"
+            role="tab"
+            aria-selected={subTab === "config"}
+            className={`seg-tab ${subTab === "config" ? "seg-tab--active" : ""}`}
             onClick={() => setSubTab("config")}
-            style={{ fontSize: 10, padding: "4px 10px", borderRadius: 4 }}
           >
-            IDS POLICIES
+            IDS Policies
           </button>
         </div>
       </div>
+
+      {errorMsg && (
+        <div
+          style={{
+            margin: "8px 16px 0",
+            padding: "8px 14px",
+            background: "rgba(220,38,38,0.12)",
+            border: "1px solid var(--red)",
+            borderRadius: 4,
+            fontSize: 11,
+            color: "var(--redl)",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+          }}
+        >
+          <span>⚠ {errorMsg}</span>
+          <button type="button" onClick={() => setErrorMsg(null)} style={{ color: "var(--tx2)", fontSize: 12 }}>
+            ✕
+          </button>
+        </div>
+      )}
 
       {statusMsg && (
         <div
@@ -338,9 +374,9 @@ export default function NetworkObserverPanel() {
               display: "grid",
               gridTemplateColumns: "55px 150px 160px 110px 95px 120px 1fr 85px",
               padding: "7px 16px",
-              fontSize: 9,
+              fontSize: 10,
               color: "var(--tx2)",
-              letterSpacing: ".08em",
+              letterSpacing: ".06em",
               textTransform: "uppercase",
               borderBottom: "1px solid var(--border)",
               background: "var(--bg1)",
@@ -359,58 +395,75 @@ export default function NetworkObserverPanel() {
           </div>
 
           <div style={{ flex: 1, overflowY: "auto" }}>
-            {filteredConns.map((c) => {
-              const isBad = c.threat !== "safe";
-              return (
-                <div
-                  key={c.id}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "55px 150px 160px 110px 95px 120px 1fr 85px",
-                    padding: "8px 16px",
-                    borderBottom: "1px solid var(--border)",
-                    alignItems: "center",
-                    fontSize: 11,
-                    background: isBad ? "rgba(225,29,72,0.04)" : "transparent",
-                    borderLeft: isBad ? "3px solid var(--red)" : "3px solid transparent",
-                  }}
-                >
-                  <span style={{ fontFamily: "var(--mono)", fontSize: 10, color: "var(--tx2)" }}>{c.proto}</span>
-                  <span style={{ fontFamily: "var(--mono)", fontSize: 10 }}>{c.local_addr}:{c.local_port}</span>
-                  <span style={{ fontFamily: "var(--mono)", fontSize: 10, color: isBad ? "var(--redl)" : "var(--tx)" }}>
-                    {c.remote_addr}:{c.remote_port}
-                  </span>
-                  <span style={{ fontSize: 11 }}>{c.process_name}</span>
-                  <span style={{ fontSize: 10, color: c.state === "ESTABLISHED" ? "var(--teall)" : "var(--tx2)" }}>{c.state}</span>
-                  <span style={{ fontSize: 10, fontFamily: "var(--mono)", color: "var(--tx2)" }}>
-                    TX {(c.bytes_tx / 1024).toFixed(1)}k · RX {(c.bytes_rx / 1024).toFixed(1)}k
-                  </span>
-                  <span>
-                    {isBad ? (
-                      <span style={{ fontSize: 9, padding: "2px 6px", borderRadius: 3, background: "rgba(225,29,72,0.15)", color: "var(--redl)", fontWeight: 700 }}>
-                        {c.threat_reason || "SUSPICIOUS CONNECTION"}
-                      </span>
-                    ) : (
-                      <span style={{ fontSize: 9, padding: "2px 6px", borderRadius: 3, background: "rgba(13,148,136,0.15)", color: "var(--teall)", fontWeight: 600 }}>
-                        CLEAN
-                      </span>
-                    )}
-                  </span>
-                  <span style={{ textAlign: "right" }}>
-                    {c.threat !== "c2_blocked" ? (
-                      <button
-                        style={{ fontSize: 9, padding: "3px 8px", borderRadius: 3, background: "rgba(225,29,72,0.12)", border: "1px solid var(--red)", color: "var(--redl)", cursor: "pointer" }}
-                        onClick={() => handleBlockIp(c.remote_addr)}
-                      >
-                        BLOCK IP
-                      </button>
-                    ) : (
-                      <span style={{ fontSize: 9, color: "var(--redl)", fontWeight: 700 }}>BLOCKED</span>
-                    )}
-                  </span>
-                </div>
-              );
-            })}
+            {filteredConns.length === 0 ? (
+              <div className="empty-state">
+                <span className="empty-icon">◈</span>
+                NO ACTIVE SOCKETS MATCHING CURRENT FILTER
+              </div>
+            ) : (
+              filteredConns.map((c) => {
+                const isBad = c.threat !== "safe";
+                const isLocalOnly = ["*", "0.0.0.0", "127.0.0.1", "::", "::1"].includes(c.remote_addr);
+                return (
+                  <div
+                    key={c.id}
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "55px 150px 160px 110px 95px 120px 1fr 85px",
+                      padding: "8px 16px",
+                      borderBottom: "1px solid var(--border)",
+                      alignItems: "center",
+                      fontSize: 11,
+                      background: isBad ? "rgba(225,29,72,0.04)" : "transparent",
+                      borderLeft: isBad ? "3px solid var(--red)" : "3px solid transparent",
+                    }}
+                  >
+                    <span style={{ fontFamily: "var(--mono)", fontSize: 10, color: "var(--tx2)" }}>{c.proto}</span>
+                    <span style={{ fontFamily: "var(--mono)", fontSize: 10 }}>{c.local_addr}:{c.local_port}</span>
+                    <span style={{ fontFamily: "var(--mono)", fontSize: 10, color: isBad ? "var(--redl)" : "var(--tx)" }}>
+                      {c.remote_addr}:{c.remote_port}
+                    </span>
+                    <span style={{ fontSize: 11 }}>{c.process_name}</span>
+                    <span style={{ fontSize: 10, color: c.state === "ESTABLISHED" ? "var(--teall)" : "var(--tx2)" }}>{c.state}</span>
+                    <span style={{ fontSize: 10, fontFamily: "var(--mono)", color: "var(--tx2)" }}>
+                      TX {(c.bytes_tx / 1024).toFixed(1)}k · RX {(c.bytes_rx / 1024).toFixed(1)}k
+                    </span>
+                    <span>
+                      {isBad ? (
+                        <span style={{ fontSize: 10, padding: "2px 6px", borderRadius: 3, background: "rgba(225,29,72,0.15)", color: "var(--redl)", fontWeight: 700 }}>
+                          {c.threat_reason || "SUSPICIOUS CONNECTION"}
+                        </span>
+                      ) : (
+                        <span style={{ fontSize: 10, padding: "2px 6px", borderRadius: 3, background: "rgba(13,148,136,0.15)", color: "var(--teall)", fontWeight: 600 }}>
+                          CLEAN
+                        </span>
+                      )}
+                    </span>
+                    <span style={{ textAlign: "right" }}>
+                      {c.threat === "c2_blocked" ? (
+                        <button
+                          type="button"
+                          style={{ fontSize: 10, padding: "3px 8px", borderRadius: 3, background: "transparent", border: "1px solid var(--border2)", color: "var(--tx1)", cursor: "pointer" }}
+                          onClick={() => handleUnblockIp(c.remote_addr)}
+                        >
+                          UNBLOCK
+                        </button>
+                      ) : isLocalOnly ? (
+                        <span style={{ fontSize: 10, color: "var(--tx3)" }}>LOCAL</span>
+                      ) : (
+                        <button
+                          type="button"
+                          style={{ fontSize: 10, padding: "3px 8px", borderRadius: 3, background: "rgba(225,29,72,0.12)", border: "1px solid var(--red)", color: "var(--redl)", cursor: "pointer" }}
+                          onClick={() => handleBlockIp(c.remote_addr)}
+                        >
+                          BLOCK IP
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       )}
@@ -649,11 +702,12 @@ export default function NetworkObserverPanel() {
                 }}
               />
               <button
+                type="button"
                 disabled={!manualIp.trim()}
-                onClick={() => {
+                onClick={async () => {
                   if (manualIp.trim()) {
-                    handleBlockIp(manualIp.trim());
-                    setManualIp("");
+                    const ok = await handleBlockIp(manualIp.trim());
+                    if (ok) setManualIp("");
                   }
                 }}
                 style={{
@@ -679,7 +733,7 @@ export default function NetworkObserverPanel() {
               display: "grid",
               gridTemplateColumns: "130px 170px 140px 130px 1fr 140px",
               padding: "7px 16px",
-              fontSize: 9,
+              fontSize: 10,
               color: "var(--tx2)",
               letterSpacing: ".08em",
               textTransform: "uppercase",
@@ -733,13 +787,13 @@ export default function NetworkObserverPanel() {
                           ? "DNS Exfiltration"
                           : a.attack_type}
                       </div>
-                      <div style={{ fontSize: 8, color: "var(--tx2)", textTransform: "uppercase" }}>{a.attack_type}</div>
+                      <div style={{ fontSize: 10, color: "var(--tx2)", textTransform: "uppercase" }}>{a.attack_type}</div>
                     </div>
 
                     <div style={{ fontFamily: "var(--mono)", fontSize: 10 }}>
                       <span style={{ color: isBlocked ? "var(--teall)" : "var(--redl)", fontWeight: 600 }}>{a.source_ip}</span>:{a.source_port}
                       {isBlocked && (
-                        <div style={{ fontSize: 8, color: "var(--teall)", fontWeight: 700 }}>[NULL-ROUTED]</div>
+                        <div style={{ fontSize: 10, color: "var(--teall)", fontWeight: 700 }}>[NULL-ROUTED]</div>
                       )}
                     </div>
 
@@ -750,7 +804,7 @@ export default function NetworkObserverPanel() {
                     <div>
                       <span
                         style={{
-                          fontSize: 9,
+                          fontSize: 10,
                           padding: "1px 6px",
                           borderRadius: 3,
                           background: a.severity === "critical" ? "rgba(225,29,72,0.18)" : "rgba(245,158,11,0.18)",
@@ -849,45 +903,52 @@ export default function NetworkObserverPanel() {
           </div>
 
           <div style={{ flex: 1, overflowY: "auto" }}>
-            {dnsQueries.map((q) => {
-              const isBad = q.verdict !== "safe";
-              return (
-                <div
-                  key={q.id}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "80px 220px 60px 140px 120px 1fr",
-                    padding: "8px 16px",
-                    borderBottom: "1px solid var(--border)",
-                    alignItems: "center",
-                    fontSize: 11,
-                    borderLeft: isBad ? "3px solid var(--red)" : "3px solid transparent",
-                    background: isBad ? "rgba(225,29,72,0.05)" : "transparent",
-                  }}
-                >
-                  <span style={{ color: "var(--tx2)", fontSize: 10 }}>
-                    {new Date(q.ts).toLocaleTimeString("en-GB", { hour12: false })}
-                  </span>
-                  <span style={{ color: isBad ? "var(--redl)" : "var(--tx)", fontWeight: isBad ? 700 : 400, fontFamily: "var(--mono)", fontSize: 11 }}>
-                    {q.query}
-                  </span>
-                  <span style={{ color: "var(--tx2)", fontSize: 10 }}>{q.qtype}</span>
-                  <span style={{ color: "var(--tx)", fontFamily: "var(--mono)", fontSize: 11 }}>{q.resolved_ip}</span>
-                  <span style={{ color: "var(--tx2)", fontSize: 11 }}>{q.process_name}</span>
-                  <span>
-                    {isBad ? (
-                      <span style={{ fontSize: 9, padding: "2px 6px", borderRadius: 3, background: "rgba(225,29,72,0.15)", color: "var(--redl)", fontWeight: 700 }}>
-                        C2 FLAGGED
-                      </span>
-                    ) : (
-                      <span style={{ fontSize: 9, padding: "2px 6px", borderRadius: 3, background: "rgba(13,148,136,0.15)", color: "var(--teall)", fontWeight: 600 }}>
-                        BENIGN
-                      </span>
-                    )}
-                  </span>
-                </div>
-              );
-            })}
+            {dnsQueries.length === 0 ? (
+              <div className="empty-state">
+                <span className="empty-icon">◈</span>
+                NO DNS QUERIES OR MANUAL IOC RESOLUTIONS RECORDED YET
+              </div>
+            ) : (
+              dnsQueries.map((q) => {
+                const isBad = q.verdict !== "safe";
+                return (
+                  <div
+                    key={q.id}
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "80px 220px 60px 140px 120px 1fr",
+                      padding: "8px 16px",
+                      borderBottom: "1px solid var(--border)",
+                      alignItems: "center",
+                      fontSize: 11,
+                      borderLeft: isBad ? "3px solid var(--red)" : "3px solid transparent",
+                      background: isBad ? "rgba(225,29,72,0.05)" : "transparent",
+                    }}
+                  >
+                    <span style={{ color: "var(--tx2)", fontSize: 10 }}>
+                      {new Date(q.ts).toLocaleTimeString("en-GB", { hour12: false })}
+                    </span>
+                    <span style={{ color: isBad ? "var(--redl)" : "var(--tx)", fontWeight: isBad ? 700 : 400, fontFamily: "var(--mono)", fontSize: 11 }}>
+                      {q.query}
+                    </span>
+                    <span style={{ color: "var(--tx2)", fontSize: 10 }}>{q.qtype}</span>
+                    <span style={{ color: "var(--tx)", fontFamily: "var(--mono)", fontSize: 11 }}>{q.resolved_ip || "—"}</span>
+                    <span style={{ color: "var(--tx2)", fontSize: 11 }}>{q.process_name}</span>
+                    <span>
+                      {isBad ? (
+                        <span style={{ fontSize: 10, padding: "2px 6px", borderRadius: 3, background: "rgba(225,29,72,0.15)", color: "var(--redl)", fontWeight: 700 }}>
+                          C2 FLAGGED
+                        </span>
+                      ) : (
+                        <span style={{ fontSize: 10, padding: "2px 6px", borderRadius: 3, background: "rgba(13,148,136,0.15)", color: "var(--teall)", fontWeight: 600 }}>
+                          BENIGN
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       )}
@@ -909,6 +970,7 @@ export default function NetworkObserverPanel() {
                 <div style={{ fontSize: 10, color: "var(--tx2)", marginTop: 2 }}>Inspects inbound/outbound packets using eBPF filters</div>
               </div>
               <button
+                type="button"
                 onClick={() => toggleConfigOption("ids_enabled")}
                 style={{
                   padding: "5px 12px",
@@ -931,6 +993,7 @@ export default function NetworkObserverPanel() {
                 <div style={{ fontSize: 10, color: "var(--tx2)", marginTop: 2 }}>Automatically null-routes source IP on confirmed attacks</div>
               </div>
               <button
+                type="button"
                 onClick={() => toggleConfigOption("auto_drop_attackers")}
                 style={{
                   padding: "5px 12px",
@@ -953,6 +1016,7 @@ export default function NetworkObserverPanel() {
                 <div style={{ fontSize: 10, color: "var(--tx2)", marginTop: 2 }}>Detects gratuitous ARP spoofing & MITM packet taps</div>
               </div>
               <button
+                type="button"
                 onClick={() => toggleConfigOption("sniffing_detection_active")}
                 style={{
                   padding: "5px 12px",
@@ -975,6 +1039,7 @@ export default function NetworkObserverPanel() {
                 <div style={{ fontSize: 10, color: "var(--tx2)", marginTop: 2 }}>Suppresses and resets horizontal Nmap/SYN port sweeps</div>
               </div>
               <button
+                type="button"
                 onClick={() => toggleConfigOption("anti_port_scan_filter")}
                 style={{
                   padding: "5px 12px",
@@ -997,6 +1062,7 @@ export default function NetworkObserverPanel() {
                 <div style={{ fontSize: 10, color: "var(--tx2)", marginTop: 2 }}>Flags base32/hex encrypted payload extraction via UDP/53</div>
               </div>
               <button
+                type="button"
                 onClick={() => toggleConfigOption("dns_tunneling_guard")}
                 style={{
                   padding: "5px 12px",
@@ -1020,20 +1086,31 @@ export default function NetworkObserverPanel() {
             </div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
               {config.blocked_ip_list.map((ip, idx) => (
-                <span
-                  key={idx}
+                <div
+                  key={`${ip}-${idx}`}
                   style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
                     fontSize: 11,
-                    fontFamily: "monospace",
-                    padding: "3px 8px",
+                    fontFamily: "var(--mono)",
+                    padding: "4px 10px",
                     background: "rgba(225,29,72,0.12)",
                     border: "1px solid var(--red)",
                     borderRadius: 4,
                     color: "var(--redl)",
                   }}
                 >
-                  {ip} [NULL-ROUTED]
-                </span>
+                  <span>{ip} [NULL-ROUTED]</span>
+                  <button
+                    type="button"
+                    className="sm-btn sm-btn--compact"
+                    style={{ height: 22, padding: "0 7px", fontSize: 10, borderColor: "var(--border2)" }}
+                    onClick={() => handleUnblockIp(ip)}
+                  >
+                    Unblock
+                  </button>
+                </div>
               ))}
               {config.blocked_ip_list.length === 0 && (
                 <span style={{ fontSize: 11, color: "var(--tx2)" }}>No IP addresses currently on blocklist</span>

@@ -17,6 +17,13 @@ import {
   evaluateProcessRules,
   evaluateCommandDryRun,
   shouldPromoteToIncident,
+  isAegisSelfProcess,
+  isAegisOwnSourceFile,
+  isValidIpAddress,
+  isValidCidr,
+  matchThreatIntel,
+  computeAuditEntryDigest,
+  verifyAuditChainEntries,
 } from "./server-security";
 
 const APP_VERSION = "1.2.0";
@@ -61,6 +68,8 @@ const MALWARE_RESULTS_FILE = path.join(DATA_DIR, "malware_results.json");
 const AUTO_PRUNE_FILE = path.join(DATA_DIR, "auto_prune_config.json");
 const NET_CONFIG_FILE = path.join(DATA_DIR, "net_defense_config.json");
 const SYSTEM_SETTINGS_FILE = path.join(DATA_DIR, "system_settings.json");
+const CUSTOM_IOCS_FILE = path.join(DATA_DIR, "custom_iocs.json");
+const CANARIES_FILE = path.join(DATA_DIR, "canaries.json");
 
 for (const dir of [DATA_DIR, QUARANTINE_DIR, SANDBOX_DIR]) {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -72,9 +81,10 @@ try {
 } catch {}
 
 // -------------------------------------------------------------
-// Real Threat Intel Feed Loader (from crates/threat-intel/src/bundled_feed.json)
+// Real Threat Intel Feed Loader (Bundled + Persisted Custom IOCs)
 // -------------------------------------------------------------
 interface ThreatIntelEntry {
+  id?: string;
   ioc: string;
   kind: string;
   feed: string;
@@ -83,16 +93,25 @@ interface ThreatIntelEntry {
   added_ts?: number;
 }
 
+let bundledThreatIntelFeed: ThreatIntelEntry[] = [];
+let customThreatIntelFeed: ThreatIntelEntry[] = [];
 let threatIntelFeed: ThreatIntelEntry[] = [];
+
+function syncCombinedThreatFeed() {
+  threatIntelFeed = [...customThreatIntelFeed, ...bundledThreatIntelFeed];
+}
+
 function loadThreatIntelFeed() {
   const feedPath = path.resolve(process.cwd(), "crates/threat-intel/src/bundled_feed.json");
   try {
     if (fs.existsSync(feedPath)) {
-      threatIntelFeed = JSON.parse(fs.readFileSync(feedPath, "utf8"));
+      bundledThreatIntelFeed = JSON.parse(fs.readFileSync(feedPath, "utf8"));
     }
   } catch (err) {
     console.warn("Could not load bundled_feed.json:", err);
   }
+  customThreatIntelFeed = readJson<ThreatIntelEntry[]>(CUSTOM_IOCS_FILE, []);
+  syncCombinedThreatFeed();
 }
 loadThreatIntelFeed();
 
@@ -168,7 +187,7 @@ function loadAuditLog(): RealAuditEntry[] {
 
   const ts = Date.now();
   const prev = "0000000000000000000000000000000000000000000000000000000000000000";
-  const digest = crypto.createHash("sha256").update(`${prev}:KERNEL_ARM:${process.pid}:aegis-engine:${ts}`).digest("hex");
+  const digest = computeAuditEntryDigest(prev, "KERNEL_ARM", process.pid, "aegis-engine", ts);
   const init: RealAuditEntry[] = [
     {
       id: `audit-${ts}`,
@@ -203,8 +222,7 @@ function recordAuditAction(
   const prev_digest = prev ? prev.digest : "0000000000000000000000000000000000000000000000000000000000000000";
 
   const ts_before = Date.now();
-  const rawData = `${prev_digest}:${action}:${pid}:${processName}:${ts_before}`;
-  const digest = crypto.createHash("sha256").update(rawData).digest("hex");
+  const digest = computeAuditEntryDigest(prev_digest, action, pid, processName, ts_before);
 
   const entry: RealAuditEntry = {
     id: `audit-${ts_before}-${Math.random().toString(36).slice(2, 6)}`,
@@ -259,6 +277,7 @@ let autoPruneConfig = readJson<any>(AUTO_PRUNE_FILE, {
   clean_sandbox_artifacts: true,
   clean_pcap_buffers: true,
   interval_hours: 6,
+  last_pruned_ts: null as number | null,
 });
 
 let systemSettings = readJson<{
@@ -268,6 +287,7 @@ let systemSettings = readJson<{
   tamper_proof_audit: boolean;
   auto_update_enabled: boolean;
   realtime_av_enabled: boolean;
+  auto_remediation_enabled?: boolean;
 }>(SYSTEM_SETTINGS_FILE, {
   process_inspection_enabled: true,
   active_kill_enabled: true,
@@ -275,13 +295,14 @@ let systemSettings = readJson<{
   tamper_proof_audit: true,
   auto_update_enabled: true,
   realtime_av_enabled: true,
+  auto_remediation_enabled: false,
 });
 
 let autoUpdateEnabled = systemSettings.auto_update_enabled;
-let autoRemediationEnabled = false;
-let lastPrunedTs: number | null = null;
+let autoRemediationEnabled = Boolean(systemSettings.auto_remediation_enabled);
+let lastPrunedTs: number | null = autoPruneConfig.last_pruned_ts ?? null;
 let filesScannedCount = malwareResultsStore.length;
-let threatsBlockedCount = incidentsStore.length;
+let threatsBlockedCount = incidentsStore.filter((i: any) => !i.resolved).length;
 
 function pushTelemetry(ev: any) {
   telemetryStore.unshift(ev);
@@ -372,7 +393,11 @@ const STATE_LABELS: Record<string, string> = {
 
 let prevTotalCpuTicks = 0;
 let prevIdleCpuTicks = 0;
+let lastCpuSampleMs = 0;
+let lastCpuDelta = 0;
+let cachedSysCpuPct = 0;
 const prevProcCpuTicks = new Map<number, number>();
+const cachedProcCpuPct = new Map<number, number>();
 let latestSystemMetrics: SystemMetrics = {
   cpu_pct: 0,
   mem_total_mb: 0,
@@ -389,7 +414,7 @@ let latestSystemMetrics: SystemMetrics = {
 };
 
 function readHostCpuMemLoad(): {
-  totalTicks: number;
+  shouldSampleCpu: boolean;
   cpuDelta: number;
   sysCpuPct: number;
   memTotalKb: number;
@@ -398,25 +423,40 @@ function readHostCpuMemLoad(): {
   load_5m: number;
   load_15m: number;
 } {
-  let totalTicks = 0;
-  let idleTicks = 0;
-  try {
-    const statLine = fs.readFileSync("/proc/stat", "utf8").split("\n")[0] || "";
-    const nums = statLine.trim().split(/\s+/).slice(1).map((n) => parseInt(n, 10) || 0);
-    if (nums.length >= 4) {
-      totalTicks = nums.reduce((a, b) => a + b, 0);
-      idleTicks = (nums[3] || 0) + (nums[4] || 0);
-    }
-  } catch {}
+  const nowMs = Date.now();
+  const shouldSampleCpu = lastCpuSampleMs === 0 || nowMs - lastCpuSampleMs >= 900;
 
-  const cpuDelta = prevTotalCpuTicks > 0 ? Math.max(1, totalTicks - prevTotalCpuTicks) : 1;
-  const idleDelta = prevIdleCpuTicks > 0 ? Math.max(0, idleTicks - prevIdleCpuTicks) : 0;
-  const sysCpuPct =
-    prevTotalCpuTicks > 0
-      ? parseFloat(Math.max(0, Math.min(100, ((cpuDelta - idleDelta) / cpuDelta) * 100)).toFixed(1))
-      : 0;
-  prevTotalCpuTicks = totalTicks;
-  prevIdleCpuTicks = idleTicks;
+  if (shouldSampleCpu) {
+    let totalTicks = 0;
+    let idleTicks = 0;
+    try {
+      const statLine = fs.readFileSync("/proc/stat", "utf8").split("\n")[0] || "";
+      // Linux /proc/stat: user nice system idle iowait irq softirq steal (first 8 columns; guest/guest_nice are subsets)
+      const nums = statLine
+        .trim()
+        .split(/\s+/)
+        .slice(1, 9)
+        .map((n) => parseInt(n, 10) || 0);
+      if (nums.length >= 4) {
+        totalTicks = nums.reduce((a, b) => a + b, 0);
+        idleTicks = (nums[3] || 0) + (nums[4] || 0);
+      }
+    } catch {}
+
+    if (prevTotalCpuTicks > 0 && totalTicks > prevTotalCpuTicks) {
+      const cpuDelta = Math.max(1, totalTicks - prevTotalCpuTicks);
+      const idleDelta = Math.max(0, Math.min(cpuDelta, idleTicks - prevIdleCpuTicks));
+      cachedSysCpuPct = parseFloat(
+        Math.max(0, Math.min(100, ((cpuDelta - idleDelta) / cpuDelta) * 100)).toFixed(1)
+      );
+      lastCpuDelta = cpuDelta;
+    } else if (lastCpuDelta <= 0) {
+      lastCpuDelta = 1;
+    }
+    prevTotalCpuTicks = totalTicks;
+    prevIdleCpuTicks = idleTicks;
+    lastCpuSampleMs = nowMs;
+  }
 
   let memTotalKb = Math.round(os.totalmem() / 1024);
   let memAvailableKb = Math.round(os.freemem() / 1024);
@@ -438,7 +478,16 @@ function readHostCpuMemLoad(): {
     load_15m = parseFloat(parts[2]) || 0;
   } catch {}
 
-  return { totalTicks, cpuDelta, sysCpuPct, memTotalKb, memAvailableKb, load_1m, load_5m, load_15m };
+  return {
+    shouldSampleCpu,
+    cpuDelta: lastCpuDelta,
+    sysCpuPct: cachedSysCpuPct,
+    memTotalKb,
+    memAvailableKb,
+    load_1m,
+    load_5m,
+    load_15m,
+  };
 }
 
 function isWhitelistedProcess(p: ProcessRaw): { trusted: boolean; reason?: string } {
@@ -520,13 +569,19 @@ function parseLinuxProcesses(): { procs: ProcessRaw[]; inodeToProc: Map<string, 
           }
         } catch {}
 
-        const prevTicks = prevProcCpuTicks.get(pid);
-        const procDelta = prevTicks !== undefined ? Math.max(0, cpu_ticks - prevTicks) : 0;
-        prevProcCpuTicks.set(pid, cpu_ticks);
-        const cpu_pct =
-          prevTicks !== undefined && host.cpuDelta > 0
-            ? parseFloat(Math.min(100, (procDelta / host.cpuDelta) * 100).toFixed(1))
-            : 0;
+        let cpu_pct = cachedProcCpuPct.get(pid) ?? 0;
+        if (host.shouldSampleCpu) {
+          const prevTicks = prevProcCpuTicks.get(pid);
+          const procDelta = prevTicks !== undefined ? Math.max(0, cpu_ticks - prevTicks) : 0;
+          prevProcCpuTicks.set(pid, cpu_ticks);
+          cpu_pct =
+            prevTicks !== undefined && host.cpuDelta > 0
+              ? parseFloat(Math.min(100, (procDelta / host.cpuDelta) * 100).toFixed(1))
+              : 0;
+          cachedProcCpuPct.set(pid, cpu_pct);
+        } else if (!prevProcCpuTicks.has(pid)) {
+          prevProcCpuTicks.set(pid, cpu_ticks);
+        }
         const mem_pct = host.memTotalKb > 0 ? parseFloat(((mem_rss_kb / host.memTotalKb) * 100).toFixed(2)) : 0;
 
         let cmdline: string[] = [];
@@ -603,10 +658,13 @@ function parseLinuxProcesses(): { procs: ProcessRaw[]; inodeToProc: Map<string, 
     console.error("Failed to read /proc:", err);
   }
 
-  // Clean up exited PIDs from prevProcCpuTicks
+  // Clean up exited PIDs from CPU caches
   const liveSet = new Set(procs.map((p) => p.pid));
   for (const oldPid of prevProcCpuTicks.keys()) {
-    if (!liveSet.has(oldPid)) prevProcCpuTicks.delete(oldPid);
+    if (!liveSet.has(oldPid)) {
+      prevProcCpuTicks.delete(oldPid);
+      cachedProcCpuPct.delete(oldPid);
+    }
   }
 
   const memTotalMb = Math.round(host.memTotalKb / 1024);
@@ -631,6 +689,32 @@ function parseLinuxProcesses(): { procs: ProcessRaw[]; inodeToProc: Map<string, 
   latestSystemMetrics = metrics;
 
   return { procs, inodeToProc, metrics };
+}
+
+function collectSocketInodeMap(): Map<string, { pid: number; name: string }> {
+  const inodeMap = new Map<string, { pid: number; name: string }>();
+  try {
+    for (const entry of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = parseInt(entry, 10);
+      try {
+        let name = `proc-${pid}`;
+        try {
+          name = fs.readFileSync(`/proc/${pid}/comm`, "utf8").trim() || name;
+        } catch {}
+        const fds = fs.readdirSync(`/proc/${pid}/fd`);
+        for (const fd of fds) {
+          try {
+            const link = fs.readlinkSync(`/proc/${pid}/fd/${fd}`);
+            if (link.startsWith("socket:[") && link.endsWith("]")) {
+              inodeMap.set(link.slice(8, -1), { pid, name });
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+  } catch {}
+  return inodeMap;
 }
 
 // Process evaluation rules are provided by ./server-security.ts (anti-false-positive calibrated).
@@ -670,7 +754,7 @@ function buildProcessTree(procs: ProcessRaw[]): any[] {
       cwd: p.cwd,
       start_time: p.start_time,
       ts: p.start_time,
-      flagged: !!anomaly,
+      flagged: shouldPromoteToIncident(anomaly) || Number(anomaly?.risk_score || 0) >= 60,
       children: [],
       anomaly,
     });
@@ -773,7 +857,7 @@ const TCP_STATES: Record<string, string> = {
   "0B": "CLOSING",
 };
 
-function parseNetworkConnections(inodeToProc: Map<string, ProcessRaw>): any[] {
+function parseNetworkConnections(inodeToProc: Map<string, { pid: number; name: string }>): any[] {
   const conns: any[] = [];
   const blockedSet = new Set<string>(netDefenseConfig.blocked_ip_list || []);
   const files = [
@@ -811,7 +895,9 @@ function parseNetworkConnections(inodeToProc: Map<string, ProcessRaw>): any[] {
         const procName = owner ? owner.name : localPort === PORT ? "aegis-server" : "kernel";
 
         const isBlocked = blockedSet.has(remoteIp);
-        const iocHit = threatIntelFeed.find((e) => e.kind === "ip" && e.ioc === remoteIp);
+        const iocHit = remoteIp && remoteIp !== "0.0.0.0" && remoteIp !== "127.0.0.1" && remoteIp !== "::" && remoteIp !== "::1"
+          ? matchThreatIntel(remoteIp, threatIntelFeed)
+          : null;
         const isSuspiciousPort = [4444, 6666, 1337, 31337, 9001].includes(remotePort) && remoteIp !== "0.0.0.0" && remoteIp !== "127.0.0.1";
 
         let threat = "safe";
@@ -890,6 +976,7 @@ function readBoundedExeBytes(exePath: string | null): Buffer | null {
 
 function inspectProcWithLiveAv(p: ProcessRaw): void {
   if (!systemSettings.realtime_av_enabled) return;
+  if (isAegisSelfProcess(p)) return;
   let mtimeMs = 0;
   let exeBuf: Buffer | null = null;
   const cacheKey = p.exe ? `${p.exe}` : "";
@@ -954,7 +1041,7 @@ function promoteProcessAvHit(p: ProcessRaw, av: NonNullable<ReturnType<typeof sc
     movement_steps: [{ ts: Date.now(), event: "Live /proc AV Scan", detail: `${av.threat_name} matched ${av.rule}`, delta: 95 }],
   });
 
-  malwareResultsStore.unshift({
+  const mrEntry: any = {
     id: `res-proc-${p.pid}-${Date.now()}`,
     target_path: p.exe || p.cmdline.join(" ") || p.name,
     file_path: p.exe || p.name,
@@ -973,7 +1060,34 @@ function promoteProcessAvHit(p: ProcessRaw, av: NonNullable<ReturnType<typeof sc
     remediation_status: av.infected ? "UNREMEDIATED" : "REVIEW_REQUIRED",
     scanned_at: Date.now(),
     status: av.infected ? "infected" : "suspicious",
-  });
+  };
+
+  if (autoRemediationEnabled && av.infected && !isAegisSelfProcess(p)) {
+    const exePath = p.exe || "";
+    const isProtectedSys = ["/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/"].some((pfx) => exePath.startsWith(pfx));
+    if (p.pid > 1 && p.pid !== process.pid && systemSettings.active_kill_enabled) {
+      try {
+        process.kill(p.pid, "SIGSTOP");
+        mrEntry.remediation_status = "AUTO_FROZEN";
+        recordAuditAction("AUTO_FREEZE", p.pid, p.name, `Auto-remediation froze infected PID ${p.pid} (${av.threat_name})`);
+      } catch {}
+    }
+    if (exePath && !isProtectedSys && !isAegisOwnSourceFile(exePath) && fs.existsSync(exePath)) {
+      try {
+        const qPath = path.join(QUARANTINE_DIR, `${path.basename(exePath)}.${Date.now()}.quarantined`);
+        fs.copyFileSync(exePath, qPath);
+        fs.chmodSync(qPath, 0o000);
+        fs.unlinkSync(exePath);
+        mrEntry.quarantined = true;
+        mrEntry.is_quarantined = true;
+        mrEntry.quarantine_path = qPath;
+        mrEntry.remediation_status = "AUTO_QUARANTINED";
+        recordAuditAction("AUTO_QUARANTINE", p.pid, exePath, `Auto-remediation moved ${av.threat_name} to ${qPath}`);
+      } catch {}
+    }
+  }
+
+  malwareResultsStore.unshift(mrEntry);
   if (malwareResultsStore.length > 250) malwareResultsStore.length = 250;
   writeJson(MALWARE_RESULTS_FILE, malwareResultsStore);
 }
@@ -1374,6 +1488,7 @@ function runKernelPoll(isInitial = false) {
           ts: Date.now(),
         };
         networkAttacksStore.unshift(atk);
+        if (networkAttacksStore.length > 200) networkAttacksStore.length = 200;
         broadcastSse("net-attack", atk);
       }
     }
@@ -1425,6 +1540,7 @@ function runKernelPoll(isInitial = false) {
           ts: Date.now(),
         };
         networkAttacksStore.unshift(atk);
+        if (networkAttacksStore.length > 200) networkAttacksStore.length = 200;
         broadcastSse("net-attack", atk);
         pushTelemetry({
           id: `tel-c2-${Date.now()}`,
@@ -1720,8 +1836,71 @@ async function queryGoBridge(action: string, extra: Record<string, any> = {}): P
   });
 }
 
+function performStoragePrune(opts: {
+  clean_temp_files?: boolean;
+  clean_sandbox?: boolean;
+  max_debug_entries?: number;
+}) {
+  let freed = 0;
+  let filesDeleted = 0;
+  if (opts.clean_temp_files !== false) {
+    for (const dir of [QUARANTINE_DIR, LEGACY_SAMPLES_DIR]) {
+      try {
+        for (const f of fs.readdirSync(dir)) {
+          const p = path.join(dir, f);
+          freed += fs.statSync(p).size;
+          fs.unlinkSync(p);
+          filesDeleted++;
+        }
+      } catch {}
+    }
+  }
+  if (opts.clean_sandbox) {
+    try {
+      for (const d of fs.readdirSync(SANDBOX_DIR)) {
+        fs.rmSync(path.join(SANDBOX_DIR, d), { recursive: true, force: true });
+        filesDeleted++;
+      }
+    } catch {}
+  }
+
+  const maxDbg = Number(opts.max_debug_entries) || autoPruneConfig.max_debug_entries || 50;
+  let dbgDeleted = 0;
+  if (debugLogStore.length > maxDbg) {
+    dbgDeleted = debugLogStore.length - maxDbg;
+    debugLogStore.length = maxDbg;
+  }
+  lastPrunedTs = Date.now();
+  autoPruneConfig.last_pruned_ts = lastPrunedTs;
+  writeJson(AUTO_PRUNE_FILE, autoPruneConfig);
+  recordAuditAction("STORAGE_PRUNE", 0, "storage", `Pruned ${filesDeleted} temp/sandbox files (${freed} bytes)`);
+
+  return {
+    success: true,
+    freed_bytes: freed,
+    debug_entries_deleted: dbgDeleted,
+    pruned_debug_entries: dbgDeleted,
+    temp_files_deleted: filesDeleted,
+    pruned_temp_files: filesDeleted,
+    sandbox_artifacts_deleted: opts.clean_sandbox ? 1 : 0,
+    pcap_buffers_deleted: 0,
+    timestamp: lastPrunedTs,
+  };
+}
+
 runKernelPoll(true);
 setInterval(() => runKernelPoll(false), 1500);
+setInterval(() => {
+  if (!autoPruneConfig.enabled) return;
+  const intervalMs = Math.max(1, Number(autoPruneConfig.interval_hours) || 6) * 3600 * 1000;
+  if (!lastPrunedTs || Date.now() - lastPrunedTs >= intervalMs) {
+    performStoragePrune({
+      clean_temp_files: autoPruneConfig.clean_temp_files,
+      clean_sandbox: autoPruneConfig.clean_sandbox_artifacts,
+      max_debug_entries: autoPruneConfig.max_debug_entries,
+    });
+  }
+}, 60000);
 
 // -------------------------------------------------------------
 // Real Shannon Entropy & Binary-Safe Antivirus Engine
@@ -1908,10 +2087,85 @@ interface RealCanary {
   description: string;
   created_ts: number;
   triggered: boolean;
+  last_event_ts?: number;
   watcher?: fs.FSWatcher;
 }
 
 const activeCanaries = new Map<string, RealCanary>();
+
+function persistCanaries() {
+  const serializable = Array.from(activeCanaries.values()).map((c) => ({
+    id: c.id,
+    token: c.token,
+    file_path: c.file_path,
+    description: c.description,
+    created_ts: c.created_ts,
+    triggered: c.triggered,
+  }));
+  writeJson(CANARIES_FILE, serializable);
+}
+
+function attachCanaryWatcher(canary: RealCanary) {
+  if (canary.watcher) {
+    try {
+      canary.watcher.close();
+    } catch {}
+  }
+  try {
+    const watcher = fs.watch(canary.file_path, (eventType) => {
+      const now = Date.now();
+      if (canary.triggered || (canary.last_event_ts && now - canary.last_event_ts < 400)) {
+        return;
+      }
+      canary.last_event_ts = now;
+      canary.triggered = true;
+      persistCanaries();
+      const inc = {
+        id: `inc-canary-${now}`,
+        kind: "honeytoken_trip",
+        severity: "critical",
+        risk_score: 99,
+        pid: 0,
+        ppid: 1,
+        process: "honeytoken_tripwire",
+        cmdline: ["fs.watch", canary.file_path],
+        exe_path: canary.file_path,
+        rule: "CANARY-001",
+        confidence: "high",
+        reason: `Honeytoken tripwire fired on live filesystem! File '${canary.file_path}' experienced '${eventType}' event.`,
+        ancestors: [1],
+        ts: new Date().toISOString(),
+        resolved: false,
+        digest: crypto.createHash("sha256").update(canary.token).digest("hex"),
+        mitre_tactic: "Credential Access",
+        mitre_technique: "Unsecured Credentials (T1552)",
+        flags: ["REAL_KERNEL_FS_TRIPWIRE", `FS_EVENT_${eventType.toUpperCase()}`],
+        factors: [{ name: "Live Filesystem Tripwire", impact: 90, desc: canary.file_path }],
+        movement_steps: [{ ts: now, event: "Filesystem Trip", detail: `${eventType} on ${canary.file_path}`, delta: 90 }],
+      };
+      pushIncident(inc);
+      pushTelemetry({
+        id: `tel-canary-${now}`,
+        ts: now,
+        event_type: "CANARY_TRIP",
+        process: "fs.watch",
+        parent: "kernel-inotify",
+        pid: 0,
+        score: 99,
+        verdict: "alert",
+        severity: "critical",
+        rule: "CANARY-001",
+        mitre_technique: "T1552",
+        mitre: "T1552",
+        detail: `Canary file touched: ${canary.file_path} (${eventType})`,
+        explanation: inc.reason,
+      });
+    });
+    canary.watcher = watcher;
+  } catch (err) {
+    console.warn("Could not attach fs.watch to canary:", err);
+  }
+}
 
 function registerCanary(filePath: string, desc: string): any {
   const token = `AEGIS-CANARY-TOKEN-${crypto.randomBytes(4).toString("hex").toUpperCase()}-${Date.now().toString(36).toUpperCase()}`;
@@ -1933,55 +2187,9 @@ function registerCanary(filePath: string, desc: string): any {
     triggered: false,
   };
 
-  try {
-    const watcher = fs.watch(fullPath, (eventType) => {
-      canary.triggered = true;
-      const inc = {
-        id: `inc-canary-${Date.now()}`,
-        kind: "honeytoken_trip",
-        severity: "critical",
-        risk_score: 99,
-        pid: 0,
-        ppid: 1,
-        process: "honeytoken_tripwire",
-        cmdline: ["fs.watch", fullPath],
-        exe_path: fullPath,
-        rule: "CANARY-001",
-        confidence: "high",
-        reason: `Honeytoken tripwire fired on live filesystem! File '${fullPath}' experienced '${eventType}' event.`,
-        ancestors: [1],
-        ts: new Date().toISOString(),
-        resolved: false,
-        digest: crypto.createHash("sha256").update(token).digest("hex"),
-        mitre_tactic: "Credential Access",
-        mitre_technique: "Unsecured Credentials (T1552)",
-        flags: ["REAL_KERNEL_FS_TRIPWIRE", `FS_EVENT_${eventType.toUpperCase()}`],
-        factors: [{ name: "Live Filesystem Tripwire", impact: 90, desc: fullPath }],
-        movement_steps: [{ ts: Date.now(), event: "Filesystem Trip", detail: `${eventType} on ${fullPath}`, delta: 90 }],
-      };
-      pushIncident(inc);
-      pushTelemetry({
-        id: `tel-canary-${Date.now()}`,
-        ts: Date.now(),
-        event_type: "CANARY_TRIP",
-        process: "fs.watch",
-        parent: "kernel-inotify",
-        pid: 0,
-        score: 99,
-        verdict: "alert",
-        severity: "critical",
-        rule: "CANARY-001",
-        mitre: "T1552",
-        detail: `Canary file touched: ${fullPath} (${eventType})`,
-        explanation: inc.reason,
-      });
-    });
-    canary.watcher = watcher;
-  } catch (err) {
-    console.warn("Could not attach fs.watch to canary:", err);
-  }
-
+  attachCanaryWatcher(canary);
   activeCanaries.set(id, canary);
+  persistCanaries();
   return {
     id: canary.id,
     token: canary.token,
@@ -1992,8 +2200,28 @@ function registerCanary(filePath: string, desc: string): any {
   };
 }
 
-// Seed one default canary on disk
-registerCanary(path.join(DATA_DIR, "decoy_ssh_vault.key"), "System Decoy SSH Honeytoken");
+function loadSavedCanaries() {
+  const saved = readJson<Array<Omit<RealCanary, "watcher">>>(CANARIES_FILE, []);
+  if (saved.length > 0) {
+    for (const item of saved) {
+      if (!fs.existsSync(item.file_path)) {
+        try {
+          fs.mkdirSync(path.dirname(item.file_path), { recursive: true });
+          fs.writeFileSync(
+            item.file_path,
+            `# AEGIS-GUARD HONEYTOKEN WATCHER\n# DO NOT MODIFY OR EXFILTRATE\nCANARY_TOKEN="${item.token}"\n# RESTORED: ${new Date().toISOString()}\n`
+          );
+        } catch {}
+      }
+      const canary: RealCanary = { ...item };
+      if (fs.existsSync(canary.file_path)) attachCanaryWatcher(canary);
+      activeCanaries.set(canary.id, canary);
+    }
+  } else {
+    registerCanary(path.join(DATA_DIR, "decoy_ssh_vault.key"), "System Decoy SSH Honeytoken");
+  }
+}
+loadSavedCanaries();
 
 // -------------------------------------------------------------
 // Real Sandbox Directory Containment & Detonation Analyzer
@@ -2183,7 +2411,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
       }
 
       case "list_network_connections": {
-        const { inodeToProc } = parseLinuxProcesses();
+        const inodeToProc = collectSocketInodeMap();
         const conns = parseNetworkConnections(inodeToProc);
         return res.json(conns);
       }
@@ -2206,7 +2434,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         if (latestPacketInspectionSnapshot) {
           return res.json(latestPacketInspectionSnapshot);
         }
-        const { inodeToProc } = parseLinuxProcesses();
+        const inodeToProc = collectSocketInodeMap();
         const conns = parseNetworkConnections(inodeToProc);
         return res.json(buildLocalPacketInspectionSnapshot(conns, readProcNetArp()));
       }
@@ -2217,7 +2445,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         writeJson(PACKET_INSPECTOR_CONFIG_FILE, packetInspectorConfig);
         await queryGoBridge("set_inspector_config", { config: packetInspectorConfig });
         recordAuditAction("PACKET_INSPECTOR_CONFIG", 0, "packet-inspector", "Updated Go/Linux packet inspection policy");
-        const { inodeToProc } = parseLinuxProcesses();
+        const inodeToProc = collectSocketInodeMap();
         const conns = parseNetworkConnections(inodeToProc);
         const snap = buildLocalPacketInspectionSnapshot(conns, readProcNetArp());
         broadcastSse("packet-inspection", snap);
@@ -2245,8 +2473,14 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
 
       case "block_remote_ip":
       case "block_ip_address": {
-        const ip = args.ip;
-        if (ip && !netDefenseConfig.blocked_ip_list.includes(ip)) {
+        const ip = String(args.ip || "").trim();
+        if (!isValidIpAddress(ip)) {
+          return res.status(400).json({ error: `Invalid IP address format: '${ip}'` });
+        }
+        if (["0.0.0.0", "127.0.0.1", "::", "::1"].includes(ip)) {
+          return res.status(400).json({ error: `Refusing to block local/loopback address '${ip}'.` });
+        }
+        if (!netDefenseConfig.blocked_ip_list.includes(ip)) {
           netDefenseConfig.blocked_ip_list.push(ip);
           writeJson(NET_CONFIG_FILE, netDefenseConfig);
         }
@@ -2270,7 +2504,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
 
       case "unblock_remote_ip":
       case "unblock_ip_address": {
-        const ip = args.ip;
+        const ip = String(args.ip || "").trim();
         if (ip) {
           netDefenseConfig.blocked_ip_list = netDefenseConfig.blocked_ip_list.filter((x: string) => x !== ip);
           writeJson(NET_CONFIG_FILE, netDefenseConfig);
@@ -2403,6 +2637,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
               }
               const full = path.join(d, entry.name);
               if (d === DATA_DIR && entry.name.endsWith(".json")) continue;
+              if (isAegisOwnSourceFile(full)) continue;
               if (entry.isDirectory()) {
                 walk(full, depth + 1);
               } else if (entry.isFile()) {
@@ -2533,6 +2768,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         let filesScanned = 0;
 
         for (const p of procs) {
+          if (isAegisSelfProcess(p)) continue;
           procsScanned++;
           const exeBuf = readBoundedExeBytes(p.exe);
           const av = scanProcessForMalware(p, exeBuf, trustedAppsStore, threatIntelFeed);
@@ -2614,6 +2850,9 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
 
       case "set_auto_remediation": {
         autoRemediationEnabled = !!args.enabled;
+        systemSettings.auto_remediation_enabled = autoRemediationEnabled;
+        writeJson(SYSTEM_SETTINGS_FILE, systemSettings);
+        recordAuditAction("AUTO_REMEDIATION", process.pid, "av-engine", `Auto-quarantine ${autoRemediationEnabled ? "ARMED" : "DISARMED"}`);
         return res.json(autoRemediationEnabled);
       }
 
@@ -2682,7 +2921,11 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
       }
 
       case "create_canary": {
-        const canary = registerCanary(args.filePath, args.description);
+        const targetFilePath = String(args.filePath || args.file_path || "").trim();
+        if (!targetFilePath) {
+          return res.status(400).json({ error: "Provide a target file path for the canary honeytoken." });
+        }
+        const canary = registerCanary(targetFilePath, String(args.description || "").trim());
         recordAuditAction("CREATE_CANARY", 0, canary.file_path, `Deployed canary honeytoken ${canary.token}`);
         return res.json(canary);
       }
@@ -2695,15 +2938,46 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
             if (fs.existsSync(c.file_path)) fs.unlinkSync(c.file_path);
           } catch {}
           activeCanaries.delete(args.id);
+          persistCanaries();
+          recordAuditAction("DELETE_CANARY", 0, c.file_path, `Removed canary honeytoken ${c.id}`);
         }
         return res.json(true);
       }
 
+      case "rearm_canary": {
+        const c = activeCanaries.get(args.id);
+        if (!c) return res.status(404).json({ error: "Canary token not found." });
+        c.triggered = false;
+        c.last_event_ts = Date.now();
+        if (!fs.existsSync(c.file_path)) {
+          fs.mkdirSync(path.dirname(c.file_path), { recursive: true });
+          fs.writeFileSync(
+            c.file_path,
+            `# AEGIS-GUARD HONEYTOKEN WATCHER\n# DO NOT MODIFY OR EXFILTRATE\nCANARY_TOKEN="${c.token}"\n# REARMED: ${new Date().toISOString()}\n`
+          );
+        }
+        attachCanaryWatcher(c);
+        persistCanaries();
+        recordAuditAction("REARM_CANARY", 0, c.file_path, `Re-armed canary honeytoken ${c.id}`);
+        return res.json({
+          id: c.id,
+          token: c.token,
+          file_path: c.file_path,
+          description: c.description,
+          created_ts: c.created_ts,
+          triggered: c.triggered,
+        });
+      }
+
       case "trigger_canary_test": {
         const c = activeCanaries.get(args.id);
-        if (c) {
-          fs.appendFileSync(c.file_path, `\n# TRIPWIRE TEST READ/WRITE AT ${new Date().toISOString()}\n`);
+        if (!c) return res.status(404).json({ error: "Canary token not found." });
+        if (!fs.existsSync(c.file_path)) {
+          fs.mkdirSync(path.dirname(c.file_path), { recursive: true });
+          fs.writeFileSync(c.file_path, `CANARY_TOKEN="${c.token}"\n`);
+          attachCanaryWatcher(c);
         }
+        fs.appendFileSync(c.file_path, `\n# TRIPWIRE TEST READ/WRITE AT ${new Date().toISOString()}\n`);
         return res.json(true);
       }
 
@@ -2823,13 +3097,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
 
       case "verify_audit_chain": {
         const log = loadAuditLog();
-        const errors: string[] = [];
-        for (let i = 1; i < log.length; i++) {
-          if (log[i].prev_digest !== log[i - 1].digest) {
-            errors.push(`Tamper detected at entry ${log[i].id}: prev_digest mismatch`);
-          }
-        }
-        return res.json(errors);
+        return res.json(verifyAuditChainEntries(log));
       }
 
       case "list_telemetry": {
@@ -2929,9 +3197,67 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         return res.json({ ips, cidrs, domains, hashes });
       }
 
+      case "list_threat_intel": {
+        return res.json(threatIntelFeed);
+      }
+
+      case "add_custom_ioc": {
+        const rawIoc = String(args.ioc || "").trim().toLowerCase();
+        const kind = String(args.kind || "ip").trim().toLowerCase();
+        const threatType = String(args.threat_type || "custom_ioc").trim();
+        const confidence = Math.min(100, Math.max(10, Number(args.confidence) || 90));
+
+        if (!rawIoc) {
+          return res.status(400).json({ error: "Indicator value cannot be empty." });
+        }
+        if (kind === "ip" && !isValidIpAddress(rawIoc)) {
+          return res.status(400).json({ error: `Invalid IP address: '${rawIoc}'` });
+        }
+        if (kind === "cidr" && !isValidCidr(rawIoc)) {
+          return res.status(400).json({ error: `Invalid IPv4 CIDR subnet (expected e.g. 198.51.100.0/24): '${rawIoc}'` });
+        }
+        if (kind === "domain" && !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(rawIoc)) {
+          return res.status(400).json({ error: `Invalid domain indicator: '${rawIoc}'` });
+        }
+        if (kind === "sha256" && !/^[a-f0-9]{64}$/.test(rawIoc)) {
+          return res.status(400).json({ error: "Invalid SHA-256 hex digest (expected 64 hex characters)." });
+        }
+        if (kind === "md5" && !/^[a-f0-9]{32}$/.test(rawIoc)) {
+          return res.status(400).json({ error: "Invalid MD5 hex digest (expected 32 hex characters)." });
+        }
+
+        const entry: ThreatIntelEntry = {
+          id: `ioc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          ioc: rawIoc,
+          kind,
+          feed: "custom_local",
+          threat_type: threatType || "custom_ioc",
+          confidence,
+          added_ts: Date.now(),
+        };
+        customThreatIntelFeed = customThreatIntelFeed.filter((e) => !(e.ioc.toLowerCase() === rawIoc && e.kind === kind));
+        customThreatIntelFeed.unshift(entry);
+        writeJson(CUSTOM_IOCS_FILE, customThreatIntelFeed);
+        syncCombinedThreatFeed();
+        recordAuditAction("ADD_CUSTOM_IOC", 0, rawIoc, `Added custom ${kind.toUpperCase()} threat indicator (${threatType})`);
+        return res.json(entry);
+      }
+
+      case "remove_custom_ioc": {
+        const iocVal = String(args.ioc || "").trim().toLowerCase();
+        const before = customThreatIntelFeed.length;
+        customThreatIntelFeed = customThreatIntelFeed.filter((e) => e.ioc.toLowerCase() !== iocVal);
+        if (customThreatIntelFeed.length !== before) {
+          writeJson(CUSTOM_IOCS_FILE, customThreatIntelFeed);
+          syncCombinedThreatFeed();
+          recordAuditAction("REMOVE_CUSTOM_IOC", 0, iocVal, "Removed custom threat indicator");
+        }
+        return res.json(true);
+      }
+
       case "check_ioc_manual": {
         const q = (args.value || "").trim().toLowerCase();
-        const hit = threatIntelFeed.find((e) => e.ioc.toLowerCase() === q);
+        const hit = matchThreatIntel(q, threatIntelFeed);
         if (hit) {
           pushDnsQuery({
             id: `dns-ioc-${Date.now()}`,
@@ -2944,7 +3270,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
             process_name: "manual-lookup",
             status: "FLAGGED",
             verdict: "malicious_c2",
-            resolved_ip: hit.kind === "ip" ? q : null,
+            resolved_ip: hit.kind === "ip" || hit.kind === "cidr" ? q : null,
             threat_score: hit.confidence,
             ts: Date.now(),
           });
@@ -3035,49 +3361,13 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
       }
 
       case "prune_logs": {
-        let freed = 0;
-        let filesDeleted = 0;
-        if (args.clean_temp_files !== false) {
-          for (const dir of [QUARANTINE_DIR, LEGACY_SAMPLES_DIR]) {
-            try {
-              for (const f of fs.readdirSync(dir)) {
-                const p = path.join(dir, f);
-                freed += fs.statSync(p).size;
-                fs.unlinkSync(p);
-                filesDeleted++;
-              }
-            } catch {}
-          }
-        }
-        if (args.clean_sandbox) {
-          try {
-            for (const d of fs.readdirSync(SANDBOX_DIR)) {
-              fs.rmSync(path.join(SANDBOX_DIR, d), { recursive: true, force: true });
-              filesDeleted++;
-            }
-          } catch {}
-        }
-
-        const maxDbg = Number(args.max_debug_entries) || autoPruneConfig.max_debug_entries || 50;
-        let dbgDeleted = 0;
-        if (debugLogStore.length > maxDbg) {
-          dbgDeleted = debugLogStore.length - maxDbg;
-          debugLogStore.length = maxDbg;
-        }
-        lastPrunedTs = Date.now();
-        recordAuditAction("STORAGE_PRUNE", 0, "storage", `Pruned ${filesDeleted} temp/sandbox files (${freed} bytes)`);
-
-        return res.json({
-          success: true,
-          freed_bytes: freed,
-          debug_entries_deleted: dbgDeleted,
-          pruned_debug_entries: dbgDeleted,
-          temp_files_deleted: filesDeleted,
-          pruned_temp_files: filesDeleted,
-          sandbox_artifacts_deleted: args.clean_sandbox ? 1 : 0,
-          pcap_buffers_deleted: 0,
-          timestamp: lastPrunedTs,
-        });
+        return res.json(
+          performStoragePrune({
+            clean_temp_files: args.clean_temp_files,
+            clean_sandbox: args.clean_sandbox,
+            max_debug_entries: args.max_debug_entries,
+          })
+        );
       }
 
       case "get_system_settings": {

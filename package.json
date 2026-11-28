@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "npm --prefix tauri-app run build && rm -rf dist && cp -r tauri-app/dist ./dist",
+    "build": "npm --prefix tauri-app run build && node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.cpSync('tauri-app/dist','dist',{recursive:true});\"",
     "lint": "npm --prefix tauri-app run build",
     "start": "tsx server.ts",
     "postinstall": "npm --prefix tauri-app install"

@@ -3,6 +3,7 @@ import type { ProcessNode } from "../types";
 import ConfidenceBadge from "./ConfidenceBadge";
 import RuleBadge from "./RuleBadge";
 import DrillDownModal from "./DrillDownModal";
+import { ChevronDownIcon, ChevronRightIcon } from "./Icons";
 
 export default function ProcessRow({
   node,
@@ -39,25 +40,29 @@ export default function ProcessRow({
       <div
         className={rowCls}
         style={{ paddingLeft: flatMode ? 12 : 12 + depth * 16 }}
-        onClick={() => setOpen(true)}
       >
         <div className="proc-name-cell">
           {has ? (
             <button
+              type="button"
               className="chevron"
-              onClick={(e) => {
-                e.stopPropagation();
-                setExp((v) => !v);
-              }}
+              aria-label={exp ? "Collapse child processes" : "Expand child processes"}
+              onClick={() => setExp((v) => !v)}
             >
-              {exp ? "▾" : "▸"}
+              {exp ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
             </button>
           ) : (
             <span className="chevron-sp" />
           )}
-          <span className="pname" title={node.cmdline.join(" ")}>
+          <button
+            type="button"
+            className="pname pname-btn"
+            aria-label={`Inspect process ${node.name} PID ${node.pid}`}
+            onClick={() => setOpen(true)}
+            title={node.cmdline.join(" ") || node.name}
+          >
             {node.name}
-          </span>
+          </button>
         </div>
 
         <span className="pid-v">{node.pid}</span>
@@ -87,28 +92,29 @@ export default function ProcessRow({
 
         <div className="status-cell">
           {!node.anomaly ? (
-            <span style={{ fontSize: 8, color: "var(--teall)", opacity: 0.75, letterSpacing: "0.04em" }}>
-              ✓ CLEAN
+            <span style={{ fontSize: 10.5, fontFamily: "var(--mono)", color: "var(--teall)", opacity: 0.82 }}>
+              Clean
             </span>
           ) : (
             <>
               <span
                 style={{
-                  fontSize: 8,
+                  fontSize: 10,
                   fontWeight: 700,
-                  padding: "1px 5px",
-                  borderRadius: 2,
+                  fontFamily: "var(--mono)",
+                  padding: "2px 6px",
+                  borderRadius: 4,
                   background:
                     riskScore >= 90
-                      ? "rgba(220,38,38,.2)"
+                      ? "rgba(220,38,38,.18)"
                       : riskScore >= 70
-                      ? "rgba(234,88,12,.2)"
-                      : "rgba(217,119,6,.2)",
+                      ? "rgba(234,88,12,.18)"
+                      : "rgba(217,119,6,.18)",
                   color:
                     riskScore >= 90
                       ? "var(--redl)"
                       : riskScore >= 70
-                      ? "#fb923c"
+                      ? "var(--orangel)"
                       : "var(--amberl)",
                   border: "1px solid currentColor",
                 }}
@@ -119,18 +125,18 @@ export default function ProcessRow({
               {node.anomaly.virus_name && (
                 <span
                   style={{
-                    fontSize: 8,
+                    fontSize: 10,
                     fontWeight: 700,
-                    padding: "1px 5px",
-                    borderRadius: 2,
-                    background: "rgba(220,38,38,.25)",
+                    fontFamily: "var(--mono)",
+                    padding: "2px 6px",
+                    borderRadius: 4,
+                    background: "rgba(220,38,38,.22)",
                     color: "var(--redl)",
                     border: "1px solid var(--red)",
-                    letterSpacing: "0.04em",
                   }}
                   title={`Virus: ${node.anomaly.virus_name} (${node.anomaly.virus_family || "Malware"})`}
                 >
-                  VIRUS: {node.anomaly.virus_family || "MALWARE"}
+                  {node.anomaly.virus_family || "MALWARE"}
                 </span>
               )}
               <RuleBadge rule={node.anomaly.rule} />

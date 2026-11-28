@@ -29,13 +29,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": [
-      "nsis",
-      "msi",
-      "deb",
-      "rpm",
-      "appimage"
-    ],
+    "targets": "all",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -75,17 +69,14 @@
       "deb": {
         "depends": [
           "libwebkit2gtk-4.1-0",
-          "libgtk-3-0",
-          "libayatana-appindicator3-1"
+          "libgtk-3-0t64 | libgtk-3-0",
+          "libayatana-appindicator3-1 | libappindicator3-1"
         ],
         "section": "security",
         "priority": "optional"
       },
       "rpm": {
-        "depends": [
-          "webkit2gtk4.1",
-          "gtk3"
-        ]
+        "depends": []
       },
       "appimage": {
         "bundleMediaFramework": false

@@ -13,9 +13,11 @@ export default function DebugLogPanel() {
   const [isPruning, setIsPruning] = useState(false);
   const [pruneResult, setPruneResult] = useState<PruneResult | null>(null);
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const PAGE = 50;
 
   async function load(off: number) {
+    setErrorMsg(null);
     try {
       const rows = await invoke<DebugEntry[]>("list_debug_log", { limit: PAGE, offset: off });
       if (Array.isArray(rows)) {
@@ -32,8 +34,8 @@ export default function DebugLogPanel() {
       }
       const stats = await invoke<StorageStats>("get_storage_stats");
       if (stats) setStorageStats(stats);
-    } catch (err) {
-      console.error("Failed to load debug log:", err);
+    } catch (err: any) {
+      setErrorMsg(`Failed to load suppressed logs: ${err?.message || String(err)}`);
     }
   }
 
@@ -44,6 +46,7 @@ export default function DebugLogPanel() {
 
   async function handleQuickPrune() {
     setIsPruning(true);
+    setErrorMsg(null);
     try {
       const res = await invoke<PruneResult>("prune_logs", {
         clean_temp_files: true,
@@ -52,8 +55,8 @@ export default function DebugLogPanel() {
       setPruneResult(res);
       await load(0);
       setTimeout(() => setPruneResult(null), 4500);
-    } catch (err) {
-      console.error("Failed to prune logs:", err);
+    } catch (err: any) {
+      setErrorMsg(`Prune failed: ${err?.message || String(err)}`);
     } finally {
       setIsPruning(false);
     }
@@ -118,6 +121,12 @@ export default function DebugLogPanel() {
         </div>
       </div>
 
+      {errorMsg && (
+        <div style={{ padding: "8px 16px", background: "var(--redd)", borderBottom: "1px solid var(--red)", fontSize: 11, color: "var(--redl)" }}>
+          ⚠ {errorMsg}
+        </div>
+      )}
+
       {pruneResult && (
         <div
           style={{
@@ -181,14 +190,17 @@ export default function DebugLogPanel() {
                   background: isExpanded ? "var(--bg3)" : "transparent",
                 }}
               >
-                <div
+                <button
+                  type="button"
+                  aria-expanded={isExpanded}
                   style={{
+                    width: "100%",
+                    textAlign: "left",
                     display: "grid",
                     gridTemplateColumns: "80px 120px 70px 140px 120px 1fr 60px",
                     padding: "7px 14px",
                     alignItems: "center",
                     gap: 8,
-                    cursor: "pointer",
                   }}
                   onClick={() => setExpandedId(isExpanded ? null : e.id)}
                 >
@@ -199,7 +211,7 @@ export default function DebugLogPanel() {
                   <span className="debug-pid">PID {e.pid}</span>
                   <span
                     style={{
-                      fontSize: 9,
+                      fontSize: 10,
                       color: "var(--vl)",
                       padding: "1px 5px",
                       background: "rgba(124,58,237,.08)",
@@ -210,17 +222,17 @@ export default function DebugLogPanel() {
                     {e.category || "General Context"}
                   </span>
                   <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                    <span style={{ fontSize: 9, color: "var(--tx2)", textDecoration: "line-through" }}>
+                    <span style={{ fontSize: 10, color: "var(--tx2)", textDecoration: "line-through" }}>
                       {e.original_score ?? 60}
                     </span>
-                    <span style={{ fontSize: 9, color: "var(--tx2)" }}>➔</span>
-                    <span style={{ fontSize: 9, fontWeight: 700, color: "var(--teall)" }}>
+                    <span style={{ fontSize: 10, color: "var(--tx2)" }}>➔</span>
+                    <span style={{ fontSize: 10, fontWeight: 700, color: "var(--teall)" }}>
                       {e.adjusted_score ?? 10} pts
                     </span>
                   </div>
                   <span
                     style={{
-                      fontSize: 10,
+                      fontSize: 10.5,
                       color: "var(--tx1)",
                       whiteSpace: "nowrap",
                       overflow: "hidden",
@@ -232,7 +244,7 @@ export default function DebugLogPanel() {
                   <span className="debug-ts" style={{ textAlign: "right" }}>
                     {new Date(e.ts).toLocaleTimeString("en-GB", { hour12: false })}
                   </span>
-                </div>
+                </button>
 
                 {isExpanded && (
                   <div

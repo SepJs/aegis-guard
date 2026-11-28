@@ -17,6 +17,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   APPIMAGE_EXTRACT_AND_RUN: "1"
+  NO_STRIP: "true"
+  CI: "true"
 
 jobs:
   verify:
@@ -30,7 +32,9 @@ jobs:
           node-version: 20
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: |
+          npm install --no-audit --no-fund
+          npm --prefix tauri-app install --no-audit --no-fund
 
       - name: Validate shell scripts
         run: bash -n aegis.sh install-gui.sh installers/*.sh
@@ -42,7 +46,7 @@ jobs:
         run: npm run build
 
   build-linux:
-    name: Build Linux (deb, rpm, AppImage, Arch/amd64, arm64, GTK3)
+    name: Build Linux (deb, rpm, AppImage, Arch pkg, musl/amd64, arm64, GTK3)
     needs: verify
     runs-on: ubuntu-22.04
     steps:
@@ -58,11 +62,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-gnu
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-unknown-linux-gnu
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install Linux desktop, GTK3, RPM, and ARM64 cross-compile dependencies
+      - name: Install Linux desktop, GTK3, RPM, Arch, musl, and ARM64 cross-compile dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -77,6 +81,9 @@ jobs:
             rpm \
             file \
             xdg-utils \
+            zstd \
+            libarchive-tools \
+            musl-tools \
             gcc-aarch64-linux-gnu \
             g++-aarch64-linux-gnu
 
@@ -86,41 +93,125 @@ jobs:
           npm --prefix tauri-app install --no-audit --no-fund
           npm run build
 
-      - name: Build Go Network Observer (linux-amd64 & linux-arm64)
+      - name: Build Go Network Observer (linux-amd64 & linux-arm64 static)
         run: |
           mkdir -p release-assets
           cd network-observer
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o ../release-assets/aegis-network-observer-linux-amd64 ./cmd/observer
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o ../release-assets/aegis-network-observer-linux-arm64 ./cmd/observer
 
-      - name: Build Rust Process Engine (amd64 + arm64) & GTK3 GUI Installer
+      - name: Build Rust Process Engine (static musl amd64/arm64) & GTK3 GUI Installer
         run: |
-          cargo build --release -p process-engine -p aegis-installer
-          install -m 755 target/release/aegis-process-engine release-assets/aegis-process-engine-linux-amd64
+          # Build static x86_64 musl daemon (runs on Alpine, Void, older glibc, and all mainstream distros)
+          if cargo build --release -p process-engine --target x86_64-unknown-linux-musl; then
+            install -m 755 target/x86_64-unknown-linux-musl/release/aegis-process-engine release-assets/aegis-process-engine-linux-amd64
+          else
+            cargo build --release -p process-engine
+            install -m 755 target/release/aegis-process-engine release-assets/aegis-process-engine-linux-amd64
+          fi
+
+          # Build GTK3 GUI installer
+          cargo build --release -p aegis-installer
           install -m 755 target/release/aegis-installer release-assets/aegis-installer-gtk-linux-amd64
 
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-            cargo build --release -p process-engine --target aarch64-unknown-linux-gnu
-          install -m 755 target/aarch64-unknown-linux-gnu/release/aegis-process-engine release-assets/aegis-process-engine-linux-arm64
+          # Build static aarch64 musl daemon (fallback to aarch64-gnu if needed)
+          if cargo build --release -p process-engine --target aarch64-unknown-linux-musl; then
+            install -m 755 target/aarch64-unknown-linux-musl/release/aegis-process-engine release-assets/aegis-process-engine-linux-arm64
+          else
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+              cargo build --release -p process-engine --target aarch64-unknown-linux-gnu
+            install -m 755 target/aarch64-unknown-linux-gnu/release/aegis-process-engine release-assets/aegis-process-engine-linux-arm64
+          fi
 
       - name: Build Tauri Linux Desktop Bundles (.deb, .rpm, .AppImage)
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
         run: npm --prefix tauri-app run tauri build -- --bundles deb,rpm,appimage
 
-      - name: Package Portable Bundles (Arch/x64, arm64, Console) & Collect Linux Packages
+      - name: Package Arch Linux (.pkg.tar.zst), Portable Bundles & Collect Linux Packages
         run: |
           TAG_NAME="${{ inputs.tag || github.ref_name }}"
           VER="${TAG_NAME#v}"
 
-          find target tauri-app/src-tauri/target -type f \( -iname "*.deb" -o -iname "*.rpm" -o -iname "*.AppImage" \) \
-            -exec cp -fv {} release-assets/ \; 2>/dev/null || true
+          for search_dir in target tauri-app/src-tauri/target; do
+            if [ -d "$search_dir" ]; then
+              find "$search_dir" -type f \( -iname "*.deb" -o -iname "*.rpm" -o -iname "*.AppImage" \) \
+                -exec cp -fv {} release-assets/ \;
+            fi
+          done
 
-          # Arch / Universal Linux x86_64 full bundle
+          DESKTOP_BIN=""
+          for candidate in target/release/Aegis-Guard tauri-app/src-tauri/target/release/Aegis-Guard; do
+            if [ -x "$candidate" ]; then
+              DESKTOP_BIN="$candidate"
+              break
+            fi
+          done
+
+          # Native Arch Linux / Manjaro / EndeavourOS package (.pkg.tar.zst)
+          if [ -n "$DESKTOP_BIN" ]; then
+            rm -rf arch-pkg
+            mkdir -p arch-pkg/usr/bin \
+                     arch-pkg/usr/share/applications \
+                     arch-pkg/usr/share/icons/hicolor/128x128/apps
+
+            install -m 755 "$DESKTOP_BIN" arch-pkg/usr/bin/Aegis-Guard
+            install -m 755 release-assets/aegis-process-engine-linux-amd64 arch-pkg/usr/bin/aegis-process-engine
+            install -m 755 release-assets/aegis-network-observer-linux-amd64 arch-pkg/usr/bin/aegis-network-observer
+            install -m 755 release-assets/aegis-installer-gtk-linux-amd64 arch-pkg/usr/bin/aegis-installer
+            install -m 644 tauri-app/src-tauri/icons/128x128.png arch-pkg/usr/share/icons/hicolor/128x128/apps/aegis-guard.png
+
+            printf '%s\n' \
+              '[Desktop Entry]' \
+              'Name=Aegis-Guard' \
+              'Comment=Real-time endpoint & network defense' \
+              'Exec=/usr/bin/Aegis-Guard' \
+              'Icon=aegis-guard' \
+              'Terminal=false' \
+              'Type=Application' \
+              'Categories=System;Security;Monitor;' \
+              'StartupNotify=true' > arch-pkg/usr/share/applications/aegis-guard.desktop
+            chmod 644 arch-pkg/usr/share/applications/aegis-guard.desktop
+
+            PKG_SIZE=$(du -sb arch-pkg/usr | awk '{print $1}')
+            BUILD_DATE=$(date +%s)
+            printf '%s\n' \
+              "pkgname = aegis-guard" \
+              "pkgbase = aegis-guard" \
+              "pkgver = ${VER}-1" \
+              "pkgdesc = Real-time endpoint detection, telemetry, and network IDS suite" \
+              "url = https://github.com/SepJs/aegis-guard" \
+              "builddate = ${BUILD_DATE}" \
+              "packager = Aegis-Guard CI <ci@aegisguard.io>" \
+              "size = ${PKG_SIZE}" \
+              "arch = x86_64" \
+              "license = MIT" \
+              "license = Apache-2.0" \
+              "depend = webkit2gtk-4.1" \
+              "depend = gtk3" \
+              "depend = libayatana-appindicator" > arch-pkg/.PKGINFO
+
+            (
+              cd arch-pkg
+              LANG=C bsdtar -czf .MTREE --format=mtree \
+                --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
+                .PKGINFO usr
+              LANG=C bsdtar --zstd -cf "../release-assets/aegis-guard-${VER}-1-x86_64.pkg.tar.zst" \
+                .PKGINFO .MTREE usr
+            )
+          fi
+
+          # Universal Linux x86_64 full bundle
           mkdir -p bundle-linux-amd64/target/release
           cp -r dist server.ts server-security.ts package.json tauri-app installers installer crates network-observer \
             aegis.sh install-gui.sh Cargo.toml Makefile README.md INSTALLATION.md bundle-linux-amd64/
-          cp release-assets/aegis-process-engine-linux-amd64 bundle-linux-amd64/target/release/aegis-process-engine
-          cp release-assets/aegis-network-observer-linux-amd64 bundle-linux-amd64/target/aegis-network-observer
-          cp release-assets/aegis-installer-gtk-linux-amd64 bundle-linux-amd64/target/release/aegis-installer
+          if [ -n "$DESKTOP_BIN" ]; then
+            install -m 755 "$DESKTOP_BIN" bundle-linux-amd64/target/release/Aegis-Guard
+          fi
+          install -m 755 release-assets/aegis-process-engine-linux-amd64 bundle-linux-amd64/target/release/aegis-process-engine
+          install -m 755 release-assets/aegis-network-observer-linux-amd64 bundle-linux-amd64/target/aegis-network-observer
+          install -m 755 release-assets/aegis-installer-gtk-linux-amd64 bundle-linux-amd64/target/release/aegis-installer
           tar -czf "release-assets/aegis-guard_${VER}_linux-amd64_portable.tar.gz" \
             --exclude='tauri-app/node_modules' \
             --exclude='tauri-app/src-tauri/target' \
@@ -130,8 +221,8 @@ jobs:
           mkdir -p bundle-linux-arm64/target/release
           cp -r dist server.ts server-security.ts package.json tauri-app installers installer crates network-observer \
             aegis.sh install-gui.sh Cargo.toml Makefile README.md INSTALLATION.md bundle-linux-arm64/
-          cp release-assets/aegis-process-engine-linux-arm64 bundle-linux-arm64/target/release/aegis-process-engine
-          cp release-assets/aegis-network-observer-linux-arm64 bundle-linux-arm64/target/aegis-network-observer
+          install -m 755 release-assets/aegis-process-engine-linux-arm64 bundle-linux-arm64/target/release/aegis-process-engine
+          install -m 755 release-assets/aegis-network-observer-linux-arm64 bundle-linux-arm64/target/aegis-network-observer
           tar -czf "release-assets/aegis-guard_${VER}_linux-arm64_portable.tar.gz" \
             --exclude='tauri-app/node_modules' \
             --exclude='tauri-app/src-tauri/target' \
@@ -200,10 +291,15 @@ jobs:
             target/x86_64-apple-darwin/release/aegis-process-engine
           chmod +x release-assets/aegis-process-engine-darwin-universal
 
+          BREW_PREFIX="$(brew --prefix)"
+          export PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/opt/gtk+3/lib/pkgconfig:${BREW_PREFIX}/opt/libffi/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           cargo build --release -p aegis-installer
-          tar -czf release-assets/aegis-installer-gtk-macos-arm64.tar.gz -C target/release aegis-installer
+          ARCH_TAG="$(uname -m)"
+          tar -czf "release-assets/aegis-installer-gtk-macos-${ARCH_TAG}.tar.gz" -C target/release aegis-installer
 
       - name: Build Tauri Universal macOS Desktop Bundles (.dmg + .app)
+        env:
+          CI: "true"
         run: npm --prefix tauri-app run tauri build -- --target universal-apple-darwin --bundles dmg,app
 
       - name: Collect macOS Bundles & Package Portable Archive
@@ -211,8 +307,19 @@ jobs:
           TAG_NAME="${{ inputs.tag || github.ref_name }}"
           VER="${TAG_NAME#v}"
 
-          find target tauri-app/src-tauri/target -type f -iname "*.dmg" -exec cp -fv {} release-assets/ \; 2>/dev/null || true
-          APP_BUNDLE=$(find target tauri-app/src-tauri/target -type d -name "Aegis-Guard.app" | head -n 1)
+          for search_dir in target tauri-app/src-tauri/target; do
+            if [ -d "$search_dir" ]; then
+              find "$search_dir" -type f -iname "*.dmg" -exec cp -fv {} release-assets/ \;
+            fi
+          done
+
+          APP_BUNDLE=""
+          for search_dir in target tauri-app/src-tauri/target; do
+            if [ -d "$search_dir" ]; then
+              APP_BUNDLE=$(find "$search_dir" -type d -name "Aegis-Guard.app" | head -n 1 || true)
+              [ -n "$APP_BUNDLE" ] && break
+            fi
+          done
           if [ -n "$APP_BUNDLE" ]; then
             tar -czf "release-assets/Aegis-Guard_${VER}_macos-universal.app.tar.gz" -C "$(dirname "$APP_BUNDLE")" "Aegis-Guard.app"
           fi
@@ -223,6 +330,9 @@ jobs:
           cp release-assets/aegis-process-engine-darwin-universal bundle-darwin/target/release/aegis-process-engine
           cp release-assets/aegis-network-observer-darwin-universal bundle-darwin/target/aegis-network-observer
           cp target/release/aegis-installer bundle-darwin/target/release/aegis-installer
+          if [ -n "$APP_BUNDLE" ] && [ -x "${APP_BUNDLE}/Contents/MacOS/Aegis-Guard" ]; then
+            cp "${APP_BUNDLE}/Contents/MacOS/Aegis-Guard" bundle-darwin/target/release/Aegis-Guard
+          fi
           tar -czf "release-assets/aegis-guard_${VER}_macos-universal_portable.tar.gz" \
             --exclude='tauri-app/node_modules' \
             --exclude='tauri-app/src-tauri/target' \
@@ -258,18 +368,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Setup MSYS2 GTK3 toolchain
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: mingw64
-          path-type: inherit
-          update: true
-          install: >-
-            mingw-w64-x86_64-gtk3
-            mingw-w64-x86_64-librsvg
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-gcc
-
       - name: Install JS dependencies and build frontend
         run: |
           npm install --no-audit --no-fund
@@ -285,17 +383,64 @@ jobs:
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
           go build -ldflags="-s -w" -o ../release-assets/aegis-network-observer-windows-amd64.exe ./cmd/observer
+          if ($LASTEXITCODE -ne 0) { throw "Go build failed for windows-amd64" }
           $env:GOARCH = "arm64"
           go build -ldflags="-s -w" -o ../release-assets/aegis-network-observer-windows-arm64.exe ./cmd/observer
+          if ($LASTEXITCODE -ne 0) { throw "Go build failed for windows-arm64" }
           Pop-Location
 
-      - name: Build Rust Process Engine (windows-amd64 & windows-arm64)
+      - name: Build Rust Process Engine (windows-amd64 & optional windows-arm64)
         shell: pwsh
         run: |
           cargo build --release -p process-engine --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Rust process-engine build failed for x86_64-pc-windows-msvc" }
           Copy-Item target/x86_64-pc-windows-msvc/release/aegis-process-engine.exe release-assets/aegis-process-engine-windows-amd64.exe -Force
-          cargo build --release -p process-engine --target aarch64-pc-windows-msvc
-          Copy-Item target/aarch64-pc-windows-msvc/release/aegis-process-engine.exe release-assets/aegis-process-engine-windows-arm64.exe -Force
+
+          $arm64Lib = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio" -Recurse -Filter msvcrt.lib -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\lib\\arm64\\msvcrt\.lib$' } |
+            Select-Object -First 1
+          if ($arm64Lib) {
+            Write-Host "Found MSVC ARM64 CRT ($($arm64Lib.FullName)); building windows-arm64 process-engine..."
+            cargo build --release -p process-engine --target aarch64-pc-windows-msvc
+            if ($LASTEXITCODE -eq 0 -and (Test-Path "target/aarch64-pc-windows-msvc/release/aegis-process-engine.exe")) {
+              Copy-Item target/aarch64-pc-windows-msvc/release/aegis-process-engine.exe release-assets/aegis-process-engine-windows-arm64.exe -Force
+            } else {
+              Write-Warning "aarch64-pc-windows-msvc process-engine build did not complete; skipping arm64 process-engine binary."
+            }
+          } else {
+            Write-Warning "MSVC ARM64 runtime libraries are not preinstalled on runner; skipping arm64 process-engine binary."
+          }
+
+      - name: Build Tauri Desktop Bundles (x64 NSIS/.msi + optional arm64 binary)
+        shell: pwsh
+        run: |
+          npm --prefix tauri-app run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis,msi
+          if ($LASTEXITCODE -ne 0) { throw "Tauri x64 build failed" }
+
+          $arm64Cl = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio" -Recurse -Filter cl.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\arm64\\cl\.exe$' } |
+            Select-Object -First 1
+          $arm64Lib = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio" -Recurse -Filter msvcrt.lib -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\lib\\arm64\\msvcrt\.lib$' } |
+            Select-Object -First 1
+          if ($arm64Cl -and $arm64Lib) {
+            Write-Host "Found MSVC ARM64 toolchain ($($arm64Cl.FullName)); building windows-arm64 desktop binary..."
+            npm --prefix tauri-app run tauri build -- --target aarch64-pc-windows-msvc --no-bundle
+          } else {
+            Write-Warning "MSVC ARM64 C/C++ toolchain not preinstalled on runner; skipping native arm64 desktop binary (arm64 network-observer will still be packaged)."
+          }
+
+      - name: Setup MSYS2 GTK3 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: mingw64
+          path-type: minimal
+          update: true
+          install: >-
+            mingw-w64-x86_64-gtk3
+            mingw-w64-x86_64-librsvg
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-gcc
 
       - name: Build Self-Contained Windows GTK3 GUI Installer (mingw64)
         shell: msys2 {0}
@@ -314,13 +459,16 @@ jobs:
           mkdir -p pkg-win-gtk/share/glib-2.0/schemas pkg-win-gtk/lib
           cp target/x86_64-pc-windows-gnu/release/aegis-installer.exe pkg-win-gtk/
           cp tauri-app/src-tauri/icons/icon.ico pkg-win-gtk/
-          ldd pkg-win-gtk/aegis-installer.exe | grep -i '/mingw64/bin/' | awk '{print $3}' | sort -u | xargs -r -I{} cp -u "{}" pkg-win-gtk/
-          for dll in /mingw64/bin/librsvg-*.dll /mingw64/bin/libxml2-*.dll /mingw64/bin/libgdk_pixbuf-*.dll /mingw64/bin/libbrotli*.dll /mingw64/bin/gspawn-win64-helper*.exe; do
-            [ -f "$dll" ] && cp -u "$dll" pkg-win-gtk/
-          done
           cp -r /mingw64/share/glib-2.0/schemas/* pkg-win-gtk/share/glib-2.0/schemas/
           glib-compile-schemas pkg-win-gtk/share/glib-2.0/schemas
           cp -r /mingw64/lib/gdk-pixbuf-2.0 pkg-win-gtk/lib/
+          {
+            ldd pkg-win-gtk/aegis-installer.exe
+            find pkg-win-gtk/lib/gdk-pixbuf-2.0 -type f -name '*.dll' -exec ldd {} +
+          } | grep -i '/mingw64/bin/' | awk '{print $3}' | sort -u | xargs -r -I{} cp -u "{}" pkg-win-gtk/
+          for dll in /mingw64/bin/librsvg-*.dll /mingw64/bin/libxml2-*.dll /mingw64/bin/libgdk_pixbuf-*.dll /mingw64/bin/libbrotli*.dll /mingw64/bin/gspawn-win64-helper*.exe; do
+            [ -f "$dll" ] && cp -u "$dll" pkg-win-gtk/
+          done
           if command -v gdk-pixbuf-query-loaders.exe >/dev/null 2>&1; then
             LOADER_DIR=$(find pkg-win-gtk/lib/gdk-pixbuf-2.0 -type d -name loaders | head -n1)
             if [ -n "$LOADER_DIR" ]; then
@@ -330,20 +478,6 @@ jobs:
             fi
           fi
 
-      - name: Build Tauri Desktop Bundles (x64 NSIS/.msi + optional arm64 binary)
-        shell: pwsh
-        run: |
-          npm --prefix tauri-app run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis,msi
-          $arm64Cl = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio" -Recurse -Filter cl.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match 'Hostx64\\arm64\\cl\.exe' } |
-            Select-Object -First 1
-          if ($arm64Cl) {
-            Write-Host "Found MSVC ARM64 compiler ($($arm64Cl.FullName)); building windows-arm64 desktop binary..."
-            npm --prefix tauri-app run tauri build -- --target aarch64-pc-windows-msvc --no-bundle
-          } else {
-            Write-Warning "MSVC ARM64 C/C++ compiler not preinstalled on runner; skipping native arm64 desktop binary (arm64 process-engine + network-observer will still be packaged)."
-          }
-
       - name: Collect Windows Bundles & Package Portable ZIPs
         shell: pwsh
         run: |
@@ -352,37 +486,71 @@ jobs:
 
           Compress-Archive -Path "pkg-win-gtk/*" -DestinationPath "release-assets/aegis-installer-gtk-windows-amd64.zip" -Force
 
-          Get-ChildItem -Path target, tauri-app/src-tauri/target -Recurse -File -Include *.exe,*.msi -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "bundle" } |
-            ForEach-Object { Copy-Item $_.FullName -Destination release-assets/ -Force }
+          foreach ($dir in @("target", "tauri-app/src-tauri/target")) {
+            if (Test-Path $dir) {
+              Get-ChildItem -Path $dir -Recurse -File -Include *.exe,*.msi -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match "bundle" } |
+                ForEach-Object { Copy-Item $_.FullName -Destination release-assets/ -Force }
+            }
+          }
 
           $winBundles = Get-ChildItem -Path release-assets -File | Where-Object { $_.Extension -in '.exe', '.msi' }
           if (-not $winBundles) {
             throw 'No Windows installer bundles were produced.'
           }
 
+          $launcherCmd = @(
+            '@echo off'
+            'cd /d "%~dp0"'
+            'if exist "aegis-process-engine.exe" start "" /B "aegis-process-engine.exe" >nul 2>&1'
+            'if exist "aegis-network-observer.exe" start "" /B "aegis-network-observer.exe" >nul 2>&1'
+            'if exist "Aegis-Guard.exe" ('
+            '  start "" "Aegis-Guard.exe"'
+            ') else ('
+            '  echo Aegis-Guard native GUI binary not present for this arch; starting console...'
+            '  set NODE_ENV=production'
+            '  npm start'
+            ')'
+          ) -join "`r`n"
+
           $win64 = "bundle-win-amd64"
           New-Item -ItemType Directory -Force -Path "$win64" | Out-Null
-          $win64App = Get-ChildItem -Path target, tauri-app/src-tauri/target -Recurse -File -Filter Aegis-Guard.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match 'x86_64-pc-windows-msvc[\\/]release' -and $_.FullName -notmatch 'bundle' } |
-            Select-Object -First 1
+          $win64App = $null
+          foreach ($dir in @("target", "tauri-app/src-tauri/target")) {
+            if (Test-Path $dir) {
+              $win64App = Get-ChildItem -Path $dir -Recurse -File -Filter Aegis-Guard.exe -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'x86_64-pc-windows-msvc[\\/]release' -and $_.FullName -notmatch 'bundle' } |
+                Select-Object -First 1
+              if ($win64App) { break }
+            }
+          }
           if (-not $win64App) { throw 'Could not locate x86_64-pc-windows-msvc release Aegis-Guard.exe' }
           Copy-Item $win64App.FullName "$win64/Aegis-Guard.exe" -Force
           Copy-Item release-assets/aegis-process-engine-windows-amd64.exe "$win64/aegis-process-engine.exe" -Force
           Copy-Item release-assets/aegis-network-observer-windows-amd64.exe "$win64/aegis-network-observer.exe" -Force
+          Set-Content -Path "$win64/Start-Aegis-Guard.cmd" -Value $launcherCmd -Encoding Ascii
           Copy-Item -Recurse dist, installers, server.ts, server-security.ts, package.json "$win64/" -Force
           Compress-Archive -Path "$win64/*" -DestinationPath "release-assets/aegis-guard_${ver}_windows-amd64_portable.zip" -Force
 
           $winArm = "bundle-win-arm64"
           New-Item -ItemType Directory -Force -Path "$winArm" | Out-Null
-          $winArmApp = Get-ChildItem -Path target, tauri-app/src-tauri/target -Recurse -File -Filter Aegis-Guard.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match 'aarch64-pc-windows-msvc[\\/]release' -and $_.FullName -notmatch 'bundle' } |
-            Select-Object -First 1
+          $winArmApp = $null
+          foreach ($dir in @("target", "tauri-app/src-tauri/target")) {
+            if (Test-Path $dir) {
+              $winArmApp = Get-ChildItem -Path $dir -Recurse -File -Filter Aegis-Guard.exe -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'aarch64-pc-windows-msvc[\\/]release' -and $_.FullName -notmatch 'bundle' } |
+                Select-Object -First 1
+              if ($winArmApp) { break }
+            }
+          }
           if ($winArmApp) {
             Copy-Item $winArmApp.FullName "$winArm/Aegis-Guard.exe" -Force
           }
-          Copy-Item release-assets/aegis-process-engine-windows-arm64.exe "$winArm/aegis-process-engine.exe" -Force
+          if (Test-Path "release-assets/aegis-process-engine-windows-arm64.exe") {
+            Copy-Item release-assets/aegis-process-engine-windows-arm64.exe "$winArm/aegis-process-engine.exe" -Force
+          }
           Copy-Item release-assets/aegis-network-observer-windows-arm64.exe "$winArm/aegis-network-observer.exe" -Force
+          Set-Content -Path "$winArm/Start-Aegis-Guard.cmd" -Value $launcherCmd -Encoding Ascii
           Copy-Item -Recurse dist, installers, server.ts, server-security.ts, package.json "$winArm/" -Force
           Compress-Archive -Path "$winArm/*" -DestinationPath "release-assets/aegis-guard_${ver}_windows-arm64_portable.zip" -Force
 
@@ -438,16 +606,17 @@ jobs:
 
             | Platform | Recommended Asset | Install / Run |
             |---|---|---|
-            | **GTK3 GUI Installer (Windows x64)** | `aegis-installer-gtk-windows-amd64.zip` | Extract ZIP and double-click `aegis-installer.exe` |
-            | **GTK3 GUI Installer (Linux amd64)** | `aegis-installer-gtk-linux-amd64` | `chmod +x aegis-installer-gtk-linux-amd64 && ./aegis-installer-gtk-linux-amd64` |
-            | **GTK3 GUI Installer (macOS)** | `aegis-installer-gtk-macos-arm64.tar.gz` | Extract and run `./aegis-installer` |
             | **Windows Desktop Installer (x64)** | `Aegis-Guard_*_x64-setup.exe` | Double-click NSIS installer (or `.msi` for enterprise) |
-            | **Windows Portable (x64 / ARM64)** | `aegis-guard_*_windows-amd64_portable.zip` / `windows-arm64_portable.zip` | Extract ZIP and launch `Aegis-Guard.exe` |
-            | **macOS Universal (Apple Silicon & Intel)** | `Aegis-Guard_*_universal.dmg` | Open `.dmg` and drag **Aegis-Guard** to Applications |
-            | **Linux (Debian / Ubuntu / Mint / Kali)** | `Aegis-Guard_*_amd64.deb` | `sudo apt install ./Aegis-Guard_*_amd64.deb` |
-            | **Linux (Fedora / RHEL / Rocky / openSUSE)** | `Aegis-Guard_*_x86_64.rpm` | `sudo dnf install ./Aegis-Guard_*_x86_64.rpm` |
-            | **Linux Universal (Arch / Alpine / Any)** | `Aegis-Guard_*_amd64.AppImage` | `chmod +x Aegis-Guard_*_amd64.AppImage && ./Aegis-Guard_*_amd64.AppImage` |
-            | **Linux Portable (Arch x86_64 / ARM64 / Console)** | `aegis-guard_*_linux-amd64_portable.tar.gz` / `linux-arm64_portable.tar.gz` | Extract and run `bash aegis.sh --console` or `bash install-gui.sh` |
+            | **Windows Portable (x64 / ARM64)** | `aegis-guard_*_windows-amd64_portable.zip` / `windows-arm64_portable.zip` | Extract ZIP and run `Start-Aegis-Guard.cmd` or `Aegis-Guard.exe` |
+            | **GTK3 GUI Installer (Windows x64)** | `aegis-installer-gtk-windows-amd64.zip` | Extract ZIP and double-click `aegis-installer.exe` |
+            | **macOS Universal (Apple Silicon & Intel)** | `Aegis-Guard_*_universal.dmg` / `.app.tar.gz` | Open `.dmg` and drag **Aegis-Guard** to Applications |
+            | **GTK3 GUI Installer (macOS)** | `aegis-installer-gtk-macos-*.tar.gz` | Extract and run `./aegis-installer` |
+            | **Debian / Ubuntu / Mint / Kali / Pop!_OS** | `Aegis-Guard_*_amd64.deb` | `sudo apt install ./Aegis-Guard_*_amd64.deb` |
+            | **Fedora / RHEL / Rocky / Alma / openSUSE** | `Aegis-Guard_*_x86_64.rpm` | `sudo dnf install ./Aegis-Guard_*_x86_64.rpm` (or `sudo zypper in`) |
+            | **Arch / Manjaro / EndeavourOS / CachyOS** | `aegis-guard-*-x86_64.pkg.tar.zst` | `sudo pacman -U ./aegis-guard-*-x86_64.pkg.tar.zst` |
+            | **Universal Linux (AppImage)** | `Aegis-Guard_*_amd64.AppImage` | `chmod +x Aegis-Guard_*_amd64.AppImage && ./Aegis-Guard_*_amd64.AppImage` |
+            | **Alpine / Void / ARM64 / Portable Linux** | `aegis-guard_*_linux-amd64_portable.tar.gz` / `linux-arm64_portable.tar.gz` | Static `musl` daemons + GUI/console launcher (`bash aegis.sh`) |
+            | **GTK3 GUI Installer (Linux amd64)** | `aegis-installer-gtk-linux-amd64` | `chmod +x aegis-installer-gtk-linux-amd64 && ./aegis-installer-gtk-linux-amd64` |
 
             Verify binary integrity with `sha256sum -c SHA256SUMS.txt`.
           files: |

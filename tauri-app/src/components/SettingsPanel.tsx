@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { invoke } from "../lib/ipc/core";
+import CustomSelect, { type SelectOption } from "./CustomSelect";
 import type {
   StorageStats,
   AutoPruneConfig,
@@ -7,6 +8,21 @@ import type {
   SystemSettings,
   RuntimeInfo,
 } from "../types";
+
+const RETENTION_OPTIONS: SelectOption<number>[] = [
+  { value: 1, label: "1 Day (Developer Clean)" },
+  { value: 3, label: "3 Days" },
+  { value: 7, label: "7 Days (Balanced)" },
+  { value: 14, label: "14 Days (Extended Forensics)" },
+  { value: 30, label: "30 Days (Archive)" },
+];
+
+const TRACE_CAP_OPTIONS: SelectOption<number>[] = [
+  { value: 25, label: "25 Entries" },
+  { value: 50, label: "50 Entries" },
+  { value: 100, label: "100 Entries (Default)" },
+  { value: 250, label: "250 Entries" },
+];
 
 export type ThemeId = "cyber-purple" | "dark-void" | "github-dark" | "obsidian-matrix";
 
@@ -317,7 +333,7 @@ export default function SettingsPanel() {
                   </div>
                   <span
                     style={{
-                      fontSize: 9,
+                      fontSize: 10,
                       fontFamily: "var(--mono)",
                       fontWeight: 600,
                       padding: "2px 6px",
@@ -408,9 +424,8 @@ export default function SettingsPanel() {
               onChange: setPermAutoUpdate,
             },
           ].map((row, idx, arr) => (
-            <label
+            <div
               key={row.id}
-              htmlFor={row.id}
               style={{
                 display: "flex",
                 alignItems: "center",
@@ -418,24 +433,27 @@ export default function SettingsPanel() {
                 gap: 16,
                 padding: "12px 0",
                 borderBottom: idx < arr.length - 1 ? "1px solid var(--border-dim)" : "none",
-                cursor: "pointer",
               }}
             >
               <div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600, color: "var(--tx0)" }}>
-                  <span>{row.title}</span>
+                  <label htmlFor={row.id} style={{ cursor: "pointer" }}>{row.title}</label>
                   <code style={{ color: row.badgeColor, fontSize: 10 }}>{row.badge}</code>
                 </div>
                 <div style={{ fontSize: 11.5, color: "var(--tx2)", marginTop: 2 }}>{row.desc}</div>
               </div>
-              <input
+              <button
                 id={row.id}
-                type="checkbox"
-                checked={row.checked}
-                onChange={(e) => row.onChange(e.target.checked)}
-                style={{ accentColor: "var(--teal)", width: 16, height: 16, cursor: "pointer", flexShrink: 0 }}
-              />
-            </label>
+                type="button"
+                role="switch"
+                aria-checked={row.checked}
+                aria-label={row.title}
+                className={`toggle-switch ${row.checked ? "toggle-switch--on" : ""}`}
+                onClick={() => row.onChange(!row.checked)}
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
           ))}
         </div>
 
@@ -560,13 +578,17 @@ export default function SettingsPanel() {
                 Runs cleanup cycles every {autoPruneConfig?.interval_hours || 6} hours.
               </div>
             </div>
-            <input
+            <button
               id="chk-auto-prune-toggle"
-              type="checkbox"
-              checked={autoPruneConfig?.enabled ?? true}
-              onChange={(e) => handleToggleAutoPrune(e.target.checked)}
-              style={{ accentColor: "var(--v)", width: 16, height: 16, cursor: "pointer" }}
-            />
+              type="button"
+              role="switch"
+              aria-checked={autoPruneConfig?.enabled ?? true}
+              aria-label="Automated Background Pruner"
+              className={`toggle-switch toggle-switch--accent ${(autoPruneConfig?.enabled ?? true) ? "toggle-switch--on" : ""}`}
+              onClick={() => handleToggleAutoPrune(!(autoPruneConfig?.enabled ?? true))}
+            >
+              <span className="toggle-knob" />
+            </button>
           </div>
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
@@ -574,53 +596,65 @@ export default function SettingsPanel() {
               <label htmlFor="select-retention-days" style={{ fontSize: 11, fontWeight: 600, color: "var(--tx2)", display: "block", marginBottom: 6 }}>
                 Log Retention Window
               </label>
-              <select
+              <CustomSelect
                 id="select-retention-days"
-                className="filter-select"
+                ariaLabel="Log Retention Window"
+                fullWidth
                 value={retentionDays}
-                onChange={(e) => setRetentionDays(Number(e.target.value))}
-                style={{ width: "100%" }}
-              >
-                <option value={1}>1 Day (Developer Clean)</option>
-                <option value={3}>3 Days</option>
-                <option value={7}>7 Days (Balanced)</option>
-                <option value={14}>14 Days (Extended Forensics)</option>
-                <option value={30}>30 Days (Archive)</option>
-              </select>
+                options={RETENTION_OPTIONS}
+                onChange={setRetentionDays}
+              />
             </div>
 
             <div>
               <label htmlFor="select-max-debug-entries" style={{ fontSize: 11, fontWeight: 600, color: "var(--tx2)", display: "block", marginBottom: 6 }}>
                 Suppressed Trace Cap
               </label>
-              <select
+              <CustomSelect
                 id="select-max-debug-entries"
-                className="filter-select"
+                ariaLabel="Suppressed Trace Cap"
+                fullWidth
                 value={maxDebugEntries}
-                onChange={(e) => setMaxDebugEntries(Number(e.target.value))}
-                style={{ width: "100%" }}
-              >
-                <option value={25}>25 Entries</option>
-                <option value={50}>50 Entries</option>
-                <option value={100}>100 Entries (Default)</option>
-                <option value={250}>250 Entries</option>
-              </select>
+                options={TRACE_CAP_OPTIONS}
+                onChange={setMaxDebugEntries}
+              />
             </div>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, marginTop: 12, fontSize: 11.5 }}>
-            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", color: "var(--tx1)" }}>
-              <input type="checkbox" checked={cleanTempFiles} onChange={(e) => setCleanTempFiles(e.target.checked)} style={{ accentColor: "var(--teal)" }} />
-              <span>Quarantine &amp; Temp Files</span>
-            </label>
-            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", color: "var(--tx1)" }}>
-              <input type="checkbox" checked={cleanSandbox} onChange={(e) => setCleanSandbox(e.target.checked)} style={{ accentColor: "var(--teal)" }} />
-              <span>Sandbox Scratch Workspaces</span>
-            </label>
-            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", color: "var(--tx1)" }}>
-              <input type="checkbox" checked={cleanPcap} onChange={(e) => setCleanPcap(e.target.checked)} style={{ accentColor: "var(--teal)" }} />
-              <span>Packet Buffers</span>
-            </label>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10, marginTop: 14, fontSize: 11.5 }}>
+            {[
+              { id: "chk-clean-temp", label: "Quarantine & Temp Files", val: cleanTempFiles, set: setCleanTempFiles },
+              { id: "chk-clean-sandbox", label: "Sandbox Scratch Workspaces", val: cleanSandbox, set: setCleanSandbox },
+              { id: "chk-clean-pcap", label: "Packet Buffers", val: cleanPcap, set: setCleanPcap },
+            ].map((item) => (
+              <div
+                key={item.id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: "8px 10px",
+                  borderRadius: "var(--r)",
+                  background: "var(--bg1)",
+                  border: "1px solid var(--border)",
+                  color: "var(--tx1)",
+                }}
+              >
+                <label htmlFor={item.id} style={{ cursor: "pointer" }}>{item.label}</label>
+                <button
+                  id={item.id}
+                  type="button"
+                  role="switch"
+                  aria-checked={item.val}
+                  aria-label={item.label}
+                  className={`toggle-switch ${item.val ? "toggle-switch--on" : ""}`}
+                  onClick={() => item.set(!item.val)}
+                >
+                  <span className="toggle-knob" />
+                </button>
+              </div>
+            ))}
           </div>
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border-dim)" }}>

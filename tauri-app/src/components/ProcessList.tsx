@@ -1,10 +1,27 @@
 import { useState, useMemo } from "react";
 import { useProcessStore } from "../store/processStore";
 import ProcessRow from "./ProcessRow";
+import CustomSelect, { type SelectOption } from "./CustomSelect";
 import type { ProcessNode } from "../types";
 
 type ViewSortMode = "tree" | "cpu" | "mem" | "pid";
 type StateFilter = "all" | "R" | "S" | "D" | "Z" | "T";
+
+const VIEW_OPTIONS: SelectOption<ViewSortMode>[] = [
+  { value: "tree", label: "Hierarchy Tree", sublabel: "Parent-child process tree" },
+  { value: "cpu", label: "Top CPU %", sublabel: "Sorted by host core load" },
+  { value: "mem", label: "Top Memory", sublabel: "Sorted by RSS footprint" },
+  { value: "pid", label: "PID (Flat)", sublabel: "Sequential flat process list" },
+];
+
+const STATE_OPTIONS: SelectOption<StateFilter>[] = [
+  { value: "all", label: "All States" },
+  { value: "R", label: "Running (R)", sublabel: "Actively executing on CPU" },
+  { value: "S", label: "Sleeping (S)", sublabel: "Interruptible wait" },
+  { value: "D", label: "Disk Wait (D)", sublabel: "Uninterruptible I/O wait" },
+  { value: "Z", label: "Zombie (Z)", sublabel: "Defunct awaiting wait()" },
+  { value: "T", label: "Stopped (T)", sublabel: "Traced or SIGSTOP frozen" },
+];
 
 export default function ProcessList() {
   const { store } = useProcessStore();
@@ -69,36 +86,34 @@ export default function ProcessList() {
     <div className="panel">
       <div className="panel-header">
         <span className="panel-title">LIVE TASK & PROCESS MONITOR</span>
-        <span className="pstat">{store.nodes.size} PROCS</span>
-        {m && <span className="pstat">{m.total_threads} THREADS</span>}
-        {store.anomalies.length > 0 && <span className="pstat pstat--warn">⚠ {store.anomalies.length} FLAGGED</span>}
+        <span className="panel-meta">
+          <strong>{store.nodes.size}</strong> procs
+          {m ? (
+            <>
+              {" · "}
+              <strong>{m.total_threads}</strong> threads
+            </>
+          ) : null}
+        </span>
+        {store.anomalies.length > 0 && <span className="pstat pstat--warn">{store.anomalies.length} FLAGGED</span>}
 
         <div className="toolbar-right">
-          <select
-            className="filter-select"
-            aria-label="Sort or view mode"
+          <CustomSelect
+            id="select-proc-view"
+            ariaLabel="Sort or view mode"
+            prefixLabel="View"
             value={viewMode}
-            onChange={(e) => setViewMode(e.target.value as ViewSortMode)}
-          >
-            <option value="tree">VIEW: HIERARCHY TREE</option>
-            <option value="cpu">SORT: TOP CPU %</option>
-            <option value="mem">SORT: TOP MEMORY</option>
-            <option value="pid">SORT: PID (FLAT)</option>
-          </select>
+            options={VIEW_OPTIONS}
+            onChange={setViewMode}
+          />
 
-          <select
-            className="filter-select"
-            aria-label="Filter by process kernel state"
+          <CustomSelect
+            id="select-proc-state"
+            ariaLabel="Filter by process kernel state"
             value={stateFilter}
-            onChange={(e) => setStateFilter(e.target.value as StateFilter)}
-          >
-            <option value="all">ALL STATES</option>
-            <option value="R">RUNNING (R)</option>
-            <option value="S">SLEEPING (S)</option>
-            <option value="D">DISK WAIT (D)</option>
-            <option value="Z">ZOMBIE (Z)</option>
-            <option value="T">STOPPED (T)</option>
-          </select>
+            options={STATE_OPTIONS}
+            onChange={setStateFilter}
+          />
 
           <input
             className="search-input"
@@ -106,8 +121,12 @@ export default function ProcessList() {
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
           />
-          <button className={`sm-btn ${anomOnly ? "sm-btn--active" : ""}`} onClick={() => setAnomOnly((v) => !v)}>
-            ANOMALIES ONLY
+          <button
+            type="button"
+            className={`sm-btn ${anomOnly ? "sm-btn--active" : ""}`}
+            onClick={() => setAnomOnly((v) => !v)}
+          >
+            Anomalies Only
           </button>
         </div>
       </div>
@@ -199,26 +218,28 @@ export default function ProcessList() {
         </div>
       )}
 
-      <div className="proc-cols">
-        <span>NAME</span>
-        <span>PID</span>
-        <span>PPID</span>
-        <span>STATE</span>
-        <span>CPU %</span>
-        <span>MEM RSS</span>
-        <span>THR</span>
-        <span>SECURITY STATUS</span>
-      </div>
+      <div className="proc-table-scroll">
+        <div className="proc-cols">
+          <span>NAME</span>
+          <span>PID</span>
+          <span>PPID</span>
+          <span>STATE</span>
+          <span>CPU %</span>
+          <span>MEM RSS</span>
+          <span>THR</span>
+          <span>SECURITY STATUS</span>
+        </div>
 
-      <div className="proc-tree">
-        {displayed.length === 0 ? (
-          <div className="empty-state">
-            <span className="empty-icon">⬡</span>
-            {store.nodes.size === 0 ? "WAITING FOR /proc KERNEL ENGINE…" : "NO MATCHES FOR CURRENT FILTER"}
-          </div>
-        ) : (
-          displayed.map((n) => <ProcessRow key={n.pid} node={n} depth={0} flatMode={isFlat} />)
-        )}
+        <div className="proc-tree">
+          {displayed.length === 0 ? (
+            <div className="empty-state">
+              <span className="empty-icon">⬡</span>
+              {store.nodes.size === 0 ? "WAITING FOR /proc KERNEL ENGINE…" : "NO MATCHES FOR CURRENT FILTER"}
+            </div>
+          ) : (
+            displayed.map((n) => <ProcessRow key={n.pid} node={n} depth={0} flatMode={isFlat} />)
+          )}
+        </div>
       </div>
     </div>
   );

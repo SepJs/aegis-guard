@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { invoke } from "../lib/ipc/core";
 import type { ThreatIncident } from "../types";
 
@@ -19,6 +19,14 @@ export default function ConfirmModal({ incident, action, onClose, onSuccess }: {
   const expected = `CONFIRM-${action.toUpperCase()}-${incident.pid}`;
   const matches = challenge.trim() === expected;
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !loading) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [loading, onClose]);
+
   async function execute() {
     if (!matches) return;
     setLoading(true); setError(null);
@@ -34,10 +42,10 @@ export default function ConfirmModal({ incident, action, onClose, onSuccess }: {
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal confirm-modal" onClick={e => e.stopPropagation()}>
+      <div className="modal confirm-modal" role="dialog" aria-modal="true" aria-label={meta.label} onClick={e => e.stopPropagation()}>
         <div className="modal-header" style={{ borderColor: meta.color }}>
           <span className="modal-proc-name" style={{ color: meta.color }}>{meta.icon} {meta.label}</span>
-          <button className="modal-close" onClick={onClose}>✕</button>
+          <button type="button" className="modal-close" aria-label="Close confirmation dialog" onClick={onClose}>✕</button>
         </div>
 
         <div className="modal-section">
@@ -68,8 +76,8 @@ export default function ConfirmModal({ incident, action, onClose, onSuccess }: {
         {error && <div style={{ margin: "0 16px 8px", padding: "8px 10px", background: "var(--redd)", border: "1px solid var(--red)", borderRadius: 4, fontSize: 10, color: "var(--redl)" }}>{error}</div>}
 
         <div style={{ display: "flex", gap: 8, padding: "12px 16px", justifyContent: "flex-end" }}>
-          <button className="sm-btn" onClick={onClose} disabled={loading}>CANCEL</button>
-          <button disabled={!matches || loading} onClick={execute}
+          <button type="button" className="sm-btn" onClick={onClose} disabled={loading}>CANCEL</button>
+          <button type="button" disabled={!matches || loading} onClick={execute}
             style={{ padding: "5px 16px", fontSize: 10, fontWeight: 700, letterSpacing: ".07em", border: `1px solid ${meta.color}`, borderRadius: 4,
               background: matches ? `${meta.color}22` : "var(--bg3)", color: matches ? meta.color : "var(--tx2)",
               cursor: matches ? "pointer" : "default", transition: "all 120ms", fontFamily: "var(--mono)" }}>

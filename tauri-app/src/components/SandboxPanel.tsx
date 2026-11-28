@@ -1,7 +1,22 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "../lib/ipc/core";
 import { listen } from "../lib/ipc/event";
+import CustomSelect, { type SelectOption } from "./CustomSelect";
 import type { SandboxAnalysisReport } from "../types";
+
+type IsolationMode = "ReadOnly-Byte-Jail" | "Namespace-Cgroup-v2" | "Chroot-Isolated-RAMFS";
+type NetworkConfineMode = "OFFLINE" | "AIR-GAPPED (Loopback Sinkhole)";
+
+const ISOLATION_OPTIONS: SelectOption<IsolationMode>[] = [
+  { value: "ReadOnly-Byte-Jail", label: "Read-Only Jail", sublabel: "chmod 0400 + Static Inspection" },
+  { value: "Namespace-Cgroup-v2", label: "Namespace + Cgroup v2", sublabel: "Isolated user/PID boundary" },
+  { value: "Chroot-Isolated-RAMFS", label: "Ephemeral Vault", sublabel: "RAM-backed chroot isolation" },
+];
+
+const CONFINEMENT_OPTIONS: SelectOption<NetworkConfineMode>[] = [
+  { value: "OFFLINE", label: "OFFLINE (Zero Sockets)", sublabel: "No execution or network access" },
+  { value: "AIR-GAPPED (Loopback Sinkhole)", label: "AIR-GAPPED Sinkhole", sublabel: "Loopback capture only" },
+];
 
 export default function SandboxPanel() {
   const [reports, setReports] = useState<SandboxAnalysisReport[]>([]);
@@ -9,8 +24,8 @@ export default function SandboxPanel() {
   const [filePath, setFilePath] = useState("");
   const [uploadedName, setUploadedName] = useState<string | null>(null);
   const [uploadedBytes, setUploadedBytes] = useState<number[] | null>(null);
-  const [isolationType, setIsolationType] = useState<"ReadOnly-Byte-Jail" | "Namespace-Cgroup-v2" | "Chroot-Isolated-RAMFS">("ReadOnly-Byte-Jail");
-  const [networkConfinement, setNetworkConfinement] = useState<"OFFLINE" | "AIR-GAPPED (Loopback Sinkhole)">("OFFLINE");
+  const [isolationType, setIsolationType] = useState<IsolationMode>("ReadOnly-Byte-Jail");
+  const [networkConfinement, setNetworkConfinement] = useState<NetworkConfineMode>("OFFLINE");
   const [spawning, setSpawning] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -25,8 +40,8 @@ export default function SandboxPanel() {
           setSelectedJailId(data[0].jail_id);
         }
       }
-    } catch (err) {
-      console.error("Failed to load sandbox reports:", err);
+    } catch (err: any) {
+      setErrorMsg(`Failed to load sandbox reports: ${err?.message || String(err)}`);
     }
   }
 
@@ -91,8 +106,8 @@ export default function SandboxPanel() {
       await invoke("terminate_sandbox_jail", { jailId });
       setNotice(`Sandbox Jail ${jailId} purged and wiped from host store.`);
       loadReports();
-    } catch (err) {
-      console.error("Failed to terminate jail:", err);
+    } catch (err: any) {
+      setErrorMsg(`Failed to purge jail: ${err?.message || String(err)}`);
     }
   }
 
@@ -123,9 +138,9 @@ export default function SandboxPanel() {
 
       {/* Control Banner for Inspecting a Real File in Isolated Jail */}
       <div style={{ padding: "12px 16px", background: "var(--bg1)", borderBottom: "1px solid var(--border)", display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label style={{ fontSize: 9, color: "var(--tx2)", textTransform: "uppercase", letterSpacing: "0.06em" }}>
-            TARGET FILE PATH ON HOST (OR BROWSE BELOW)
+        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+          <label style={{ fontSize: 10, fontWeight: 600, color: "var(--tx2)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+            TARGET FILE PATH ON HOST
           </label>
           <input
             type="text"
@@ -139,12 +154,12 @@ export default function SandboxPanel() {
                 setUploadedName(null);
               }
             }}
-            style={{ width: 280, padding: "5px 9px", fontSize: 11, background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 4, color: "var(--tx)" }}
+            style={{ width: 270 }}
           />
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label style={{ fontSize: 9, color: "var(--tx2)", textTransform: "uppercase", letterSpacing: "0.06em" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+          <label style={{ fontSize: 10, fontWeight: 600, color: "var(--tx2)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
             UPLOAD FILE BYTES
           </label>
           <input
@@ -157,46 +172,46 @@ export default function SandboxPanel() {
             }}
           />
           <button
+            type="button"
             className="sm-btn"
             onClick={() => fileInputRef.current?.click()}
-            style={{ padding: "5px 10px", fontSize: 11 }}
           >
-            {uploadedName ? `✓ ${uploadedName}` : "CHOOSE LOCAL FILE…"}
+            {uploadedName ? `✓ ${uploadedName}` : "Choose Local File…"}
           </button>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label style={{ fontSize: 9, color: "var(--tx2)", textTransform: "uppercase", letterSpacing: "0.06em" }}>ISOLATION MODE</label>
-          <select
+        <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 205 }}>
+          <label style={{ fontSize: 10, fontWeight: 600, color: "var(--tx2)", textTransform: "uppercase", letterSpacing: "0.05em" }}>ISOLATION MODE</label>
+          <CustomSelect
+            id="select-sandbox-isolation"
+            ariaLabel="Sandbox isolation mode"
+            fullWidth
             value={isolationType}
-            onChange={(e) => setIsolationType(e.target.value as any)}
-            style={{ padding: "5px 8px", fontSize: 11, background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 4, color: "var(--tx)" }}
-          >
-            <option value="ReadOnly-Byte-Jail">Read-Only Jail (chmod 0400 + Static Analysis)</option>
-            <option value="Namespace-Cgroup-v2">Namespace + Cgroup Boundary</option>
-            <option value="Chroot-Isolated-RAMFS">Ephemeral Vault Isolation</option>
-          </select>
+            options={ISOLATION_OPTIONS}
+            onChange={setIsolationType}
+          />
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label style={{ fontSize: 9, color: "var(--tx2)", textTransform: "uppercase", letterSpacing: "0.06em" }}>NETWORK CONFINEMENT</label>
-          <select
+        <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 205 }}>
+          <label style={{ fontSize: 10, fontWeight: 600, color: "var(--tx2)", textTransform: "uppercase", letterSpacing: "0.05em" }}>NETWORK CONFINEMENT</label>
+          <CustomSelect
+            id="select-sandbox-confinement"
+            ariaLabel="Sandbox network confinement"
+            fullWidth
             value={networkConfinement}
-            onChange={(e) => setNetworkConfinement(e.target.value as any)}
-            style={{ padding: "5px 8px", fontSize: 11, background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 4, color: "var(--tx)" }}
-          >
-            <option value="OFFLINE">OFFLINE (Zero Execution / Zero Sockets)</option>
-            <option value="AIR-GAPPED (Loopback Sinkhole)">AIR-GAPPED (Loopback Sinkhole)</option>
-          </select>
+            options={CONFINEMENT_OPTIONS}
+            onChange={setNetworkConfinement}
+          />
         </div>
 
         <div style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "flex-end" }}>
           <button
+            type="button"
             className="action-btn action-btn--primary"
             onClick={handleLaunchJail}
             disabled={spawning || (!filePath.trim() && !uploadedBytes)}
           >
-            {spawning ? "INSPECTING…" : "⊕ ISOLATE & INSPECT FILE"}
+            {spawning ? "Inspecting…" : "Isolate & Inspect File"}
           </button>
         </div>
       </div>
@@ -208,9 +223,9 @@ export default function SandboxPanel() {
       )}
 
       {/* Main Split Body: Jails List on Left, Real Static Inspection Report on Right */}
-      <div style={{ display: "flex", flex: 1, overflow: "hidden" }}>
+      <div className="sandbox-split">
         {/* Left Sidebar: Jails List */}
-        <div style={{ width: 310, borderRight: "1px solid var(--border)", display: "flex", flexDirection: "column", background: "var(--bg0)", overflowY: "auto" }}>
+        <div className="sandbox-sidebar">
           <div style={{ padding: "8px 12px", fontSize: 10, color: "var(--tx2)", fontWeight: 600, letterSpacing: "0.05em", borderBottom: "1px solid var(--border)", background: "var(--bg1)" }}>
             CONTAINED SAMPLE JAILS ({reports.length})
           </div>
@@ -223,10 +238,14 @@ export default function SandboxPanel() {
             reports.map((r) => {
               const isSelected = r.jail_id === selectedJailId;
               return (
-                <div
+                <button
                   key={r.jail_id}
+                  type="button"
+                  aria-pressed={isSelected}
                   onClick={() => setSelectedJailId(r.jail_id)}
                   style={{
+                    width: "100%",
+                    textAlign: "left",
                     padding: "10px 14px",
                     borderBottom: "1px solid var(--border)",
                     cursor: "pointer",
@@ -241,7 +260,7 @@ export default function SandboxPanel() {
                     </span>
                     <span
                       style={{
-                        fontSize: 9,
+                        fontSize: 10,
                         padding: "1px 6px",
                         borderRadius: 3,
                         background: r.status === "analyzed" ? "rgba(13,148,136,0.2)" : "rgba(225,29,72,0.2)",
@@ -261,10 +280,10 @@ export default function SandboxPanel() {
                     </span>
                   </div>
 
-                  <div style={{ fontSize: 9, color: "var(--tx3)", marginTop: 4, fontFamily: "var(--mono)" }}>
+                  <div style={{ fontSize: 10, color: "var(--tx3)", marginTop: 4, fontFamily: "var(--mono)" }}>
                     {r.jail_id} · {r.isolation_type.split(" ")[0]}
                   </div>
-                </div>
+                </button>
               );
             })
           )}
@@ -318,6 +337,7 @@ export default function SandboxPanel() {
               <div style={{ display: "flex", gap: 8 }}>
                 {selectedReport.status !== "terminated" && (
                   <button
+                    type="button"
                     className="action-btn action-btn--danger"
                     onClick={() => handleTerminateJail(selectedReport.jail_id)}
                   >

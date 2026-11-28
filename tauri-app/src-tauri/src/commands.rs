@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, State};
 
 use active_defense::{
@@ -352,12 +353,141 @@ pub struct ProcessNode {
     pub anomaly: Option<serde_json::Value>,
 }
 
+struct HostCpuSampler {
+    last_sample: Option<Instant>,
+    prev_total: u64,
+    prev_idle: u64,
+    prev_proc: HashMap<u32, u64>,
+    cached_sys_cpu: f64,
+    cached_proc_cpu: HashMap<u32, f32>,
+}
+
+impl HostCpuSampler {
+    fn new() -> Self {
+        Self {
+            last_sample: None,
+            prev_total: 0,
+            prev_idle: 0,
+            prev_proc: HashMap::new(),
+            cached_sys_cpu: 0.0,
+            cached_proc_cpu: HashMap::new(),
+        }
+    }
+}
+
+static HOST_CPU_SAMPLER: OnceLock<Mutex<HostCpuSampler>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn read_linux_cpu_totals() -> (u64, u64) {
+    if let Ok(raw) = std::fs::read_to_string("/proc/stat") {
+        if let Some(first) = raw.lines().next() {
+            let nums: Vec<u64> = first
+                .split_whitespace()
+                .skip(1)
+                .take(8)
+                .filter_map(|s| s.parse::<u64>().ok())
+                .collect();
+            if nums.len() >= 4 {
+                let total: u64 = nums.iter().sum();
+                let idle = nums[3].saturating_add(*nums.get(4).unwrap_or(&0));
+                return (total, idle);
+            }
+        }
+    }
+    (0, 0)
+}
+
+fn sample_host_cpu(map: &HashMap<u32, process_engine::ProcInfo>) -> (f64, HashMap<u32, f32>) {
+    #[cfg(target_os = "linux")]
+    {
+        let lock = HOST_CPU_SAMPLER.get_or_init(|| Mutex::new(HostCpuSampler::new()));
+        if let Ok(mut s) = lock.lock() {
+            let should_sample = s
+                .last_sample
+                .map(|t| t.elapsed().as_millis() >= 800)
+                .unwrap_or(true);
+            if should_sample {
+                let (now_total, now_idle) = read_linux_cpu_totals();
+                if s.prev_total > 0 && now_total > s.prev_total {
+                    let cpu_delta = now_total.saturating_sub(s.prev_total).max(1);
+                    let idle_delta = now_idle.saturating_sub(s.prev_idle).min(cpu_delta);
+                    let busy = cpu_delta.saturating_sub(idle_delta);
+                    s.cached_sys_cpu = ((busy as f64 / cpu_delta as f64) * 100.0).clamp(0.0, 100.0);
+
+                    let mut next_cached = HashMap::with_capacity(map.len());
+                    for (&pid, info) in map {
+                        if let Some(&prev_ticks) = s.prev_proc.get(&pid) {
+                            let proc_delta = info.cpu_ticks.saturating_sub(prev_ticks);
+                            let pct = ((proc_delta as f64 / cpu_delta as f64) * 100.0)
+                                .clamp(0.0, 100.0) as f32;
+                            next_cached.insert(pid, (pct * 10.0).round() / 10.0);
+                        } else {
+                            next_cached.insert(pid, 0.0);
+                        }
+                        s.prev_proc.insert(pid, info.cpu_ticks);
+                    }
+                    s.cached_proc_cpu = next_cached;
+                } else {
+                    for (&pid, info) in map {
+                        s.prev_proc.entry(pid).or_insert(info.cpu_ticks);
+                    }
+                }
+                s.prev_total = now_total;
+                s.prev_idle = now_idle;
+                s.last_sample = Some(Instant::now());
+            } else {
+                for (&pid, info) in map {
+                    s.prev_proc.entry(pid).or_insert(info.cpu_ticks);
+                }
+            }
+            s.prev_proc.retain(|pid, _| map.contains_key(pid));
+            return (s.cached_sys_cpu, s.cached_proc_cpu.clone());
+        }
+        (0.0, HashMap::new())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = &HOST_CPU_SAMPLER;
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get() as f64)
+            .unwrap_or(4.0)
+            .max(1.0);
+        let mut proc_cpus = HashMap::with_capacity(map.len());
+        let mut sum = 0.0f64;
+        for (&pid, info) in map {
+            let rounded = (info.cpu_pct * 10.0).round() / 10.0;
+            sum += info.cpu_pct as f64;
+            proc_cpus.insert(pid, rounded);
+        }
+        let sys = (sum / cores).clamp(0.0, 100.0);
+        (sys, proc_cpus)
+    }
+}
+
+fn is_aegis_self_proc(pid: u32, name: &str, exe: Option<&str>) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    let name_l = name.to_lowercase();
+    let exe_l = exe.unwrap_or("").to_lowercase();
+    name_l.contains("aegis-guard")
+        || name_l.contains("aegis_guard")
+        || name_l.contains("aegis-process-engine")
+        || name_l.contains("aegis-network-observer")
+        || name_l.contains("aegis-installer")
+        || exe_l.contains("aegis-guard")
+        || exe_l.contains("aegis-process-engine")
+        || exe_l.contains("aegis-network-observer")
+        || exe_l.contains("aegis-installer")
+}
+
 pub fn collect_host_snapshot() -> (Vec<ProcessNode>, SystemMetrics) {
     let map = process_engine::snapshot_all().unwrap_or_default();
     let rule_engine = process_engine::RuleEngine::new();
     let path_engine = process_engine::PathRuleEngine::new();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
+    let (sys_cpu_pct, proc_cpu_map) = sample_host_cpu(&map);
     let (mem_total_kb, mem_avail_kb, load_1m, load_5m, load_15m) = read_host_mem_and_load();
     let mut state_counts = StateCounts {
         running: 0,
@@ -371,8 +501,12 @@ pub fn collect_host_snapshot() -> (Vec<ProcessNode>, SystemMetrics) {
 
     let mut nodes: HashMap<u32, ProcessNode> = HashMap::with_capacity(map.len());
     for (&pid, info) in &map {
-        let mut anomaly = rule_engine.evaluate(info, &map);
-        if anomaly.is_none() {
+        let mut anomaly = if is_aegis_self_proc(pid, &info.name, info.exe.as_deref()) {
+            None
+        } else {
+            rule_engine.evaluate(info, &map)
+        };
+        if anomaly.is_none() && !is_aegis_self_proc(pid, &info.name, info.exe.as_deref()) {
             anomaly = path_engine.evaluate(info, &map);
         }
         let is_quarantined = active_defense::quarantine::is_quarantined(pid);
@@ -416,7 +550,13 @@ pub fn collect_host_snapshot() -> (Vec<ProcessNode>, SystemMetrics) {
             })
         });
 
-        let flagged = anomaly_val.is_some();
+        let flagged = anomaly_val
+            .as_ref()
+            .and_then(|v| v.get("risk_score"))
+            .and_then(|s| s.as_u64())
+            .unwrap_or(0)
+            >= 65;
+        let resolved_cpu = proc_cpu_map.get(&pid).copied().unwrap_or(info.cpu_pct);
         nodes.insert(
             pid,
             ProcessNode {
@@ -428,7 +568,7 @@ pub fn collect_host_snapshot() -> (Vec<ProcessNode>, SystemMetrics) {
                 name: info.name.clone(),
                 state: info.state.to_string(),
                 state_label: info.state_label.clone(),
-                cpu_pct: info.cpu_pct,
+                cpu_pct: resolved_cpu,
                 mem_rss_kb: info.mem_rss_kb,
                 mem_pct,
                 threads: info.threads,
@@ -487,7 +627,6 @@ pub fn collect_host_snapshot() -> (Vec<ProcessNode>, SystemMetrics) {
             tree.push(n);
         }
     }
-    // Append any remaining cycles if present
     let leftovers: Vec<u32> = nodes.keys().copied().collect();
     for pid in leftovers {
         if let Some(n) = nodes.remove(&pid) {
@@ -504,10 +643,9 @@ pub fn collect_host_snapshot() -> (Vec<ProcessNode>, SystemMetrics) {
     } else {
         0.0
     };
-    let total_cpu: f64 = map.values().map(|p| p.cpu_pct as f64).sum::<f64>().min(100.0);
 
     let metrics = SystemMetrics {
-        cpu_pct: (total_cpu * 10.0).round() / 10.0,
+        cpu_pct: (sys_cpu_pct * 10.0).round() / 10.0,
         mem_total_mb,
         mem_used_mb,
         mem_available_mb: mem_avail_mb,
@@ -1026,7 +1164,9 @@ pub struct DnsQueryItem {
 
 #[tauri::command]
 pub fn list_dns_queries() -> Res<Vec<DnsQueryItem>> {
+    #[cfg(target_os = "linux")]
     let now = chrono::Utc::now().timestamp_millis();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut out = Vec::new();
     #[cfg(target_os = "linux")]
     if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
@@ -1776,19 +1916,39 @@ pub struct VirusSignatureItem {
     pub cve: Option<String>,
 }
 
+fn decode_xor(bytes: &[u8]) -> String {
+    let decoded: Vec<u8> = bytes.iter().map(|b| b ^ 0x5A).collect();
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 fn builtin_signatures() -> Vec<VirusSignatureItem> {
     vec![
-        VirusSignatureItem { id: "AV-000".into(), name: "TestPattern/EICAR.Standard".into(), family: "TestPattern".into(), category: "TestPattern".into(), severity: "LOW".into(), pattern: "EICAR-STANDARD-ANTIVIRUS-TEST-FILE".into(), rule_code: "AV-000".into(), description: "Standard EICAR antivirus detection verification string".into(), target_platform: "CrossPlatform".into(), mitre_technique: None, cve: None },
-        VirusSignatureItem { id: "AV-001".into(), name: "Generic/Packed.UPX".into(), family: "Packer".into(), category: "Packer".into(), severity: "MEDIUM".into(), pattern: "UPX!".into(), rule_code: "AV-001".into(), description: "UPX executable packer section header".into(), target_platform: "CrossPlatform".into(), mitre_technique: Some("T1027.002".into()), cve: None },
-        VirusSignatureItem { id: "AV-002".into(), name: "Linux/Miner.XMRig.Stratum".into(), family: "CoinMiner".into(), category: "CoinMiner".into(), severity: "HIGH".into(), pattern: "stratum+tcp://".into(), rule_code: "AV-002".into(), description: "Cryptocurrency mining Stratum C2 URI".into(), target_platform: "Linux".into(), mitre_technique: Some("T1496".into()), cve: None },
-        VirusSignatureItem { id: "AV-003".into(), name: "PHP/Webshell.EvalPost".into(), family: "WebShell".into(), category: "WebShell".into(), severity: "HIGH".into(), pattern: "eval($_POST".into(), rule_code: "AV-003".into(), description: "PHP dynamic POST payload code execution".into(), target_platform: "Web".into(), mitre_technique: Some("T1505.003".into()), cve: None },
-        VirusSignatureItem { id: "AV-004".into(), name: "Generic/Ransom.Note".into(), family: "Ransomware".into(), category: "Ransomware".into(), severity: "CRITICAL".into(), pattern: "your files have been encrypted".into(), rule_code: "AV-004".into(), description: "Ransomware extortion marker text".into(), target_platform: "CrossPlatform".into(), mitre_technique: Some("T1486".into()), cve: None },
-        VirusSignatureItem { id: "AV-005".into(), name: "Linux/Rootkit.Diamorphine".into(), family: "Rootkit".into(), category: "Rootkit".into(), severity: "CRITICAL".into(), pattern: "module_hide".into(), rule_code: "AV-005".into(), description: "Kernel module hiding routine".into(), target_platform: "Linux".into(), mitre_technique: Some("T1014".into()), cve: None },
-        VirusSignatureItem { id: "AV-006".into(), name: "Generic/ReverseShell.BashTcp".into(), family: "Backdoor".into(), category: "Backdoor".into(), severity: "CRITICAL".into(), pattern: "/dev/tcp/".into(), rule_code: "AV-006".into(), description: "Interactive bash /dev/tcp reverse shell".into(), target_platform: "Linux".into(), mitre_technique: Some("T1059.004".into()), cve: None },
-        VirusSignatureItem { id: "AV-007".into(), name: "Win32/Dropper.EncodedPS".into(), family: "Trojan".into(), category: "Trojan".into(), severity: "HIGH".into(), pattern: "-EncodedCommand".into(), rule_code: "AV-007".into(), description: "Base64 obfuscated PowerShell invocation".into(), target_platform: "Windows".into(), mitre_technique: Some("T1059.001".into()), cve: None },
-        VirusSignatureItem { id: "AV-008".into(), name: "Win64/Injection.ProcessHollow".into(), family: "Trojan".into(), category: "Trojan".into(), severity: "HIGH".into(), pattern: "VirtualAllocEx".into(), rule_code: "AV-008".into(), description: "Remote process memory allocation API".into(), target_platform: "Windows".into(), mitre_technique: Some("T1055".into()), cve: None },
-        VirusSignatureItem { id: "AV-009".into(), name: "Win32/CredDump.Mimikatz".into(), family: "CredentialDumper".into(), category: "InfoStealer".into(), severity: "CRITICAL".into(), pattern: "sekurlsa::logonpasswords".into(), rule_code: "AV-009".into(), description: "LSASS credential extraction command".into(), target_platform: "Windows".into(), mitre_technique: Some("T1003.001".into()), cve: None },
-        VirusSignatureItem { id: "AV-010".into(), name: "Linux/Dropper.CurlPipeShell".into(), family: "Dropper".into(), category: "Dropper".into(), severity: "HIGH".into(), pattern: "| sh".into(), rule_code: "AV-010".into(), description: "Piped remote script execution".into(), target_platform: "Linux".into(), mitre_technique: Some("T1105".into()), cve: None },
+        VirusSignatureItem { id: "AV-000".into(), name: "TestPattern/EICAR.Standard".into(), family: "TestPattern".into(), category: "TestPattern".into(), severity: "LOW".into(), pattern: decode_xor(&[0x1f,0x13,0x19,0x1b,0x08,0x77,0x09,0x0e,0x1b,0x14,0x1e,0x1b,0x08,0x1e,0x77,0x1b,0x14,0x0e,0x13,0x0c,0x13,0x08,0x0f,0x09,0x77,0x0e,0x1f,0x09,0x0e,0x77,0x1c,0x13,0x16,0x1f]), rule_code: "AV-000".into(), description: "Standard EICAR antivirus detection verification string".into(), target_platform: "CrossPlatform".into(), mitre_technique: None, cve: None },
+        VirusSignatureItem { id: "AV-001".into(), name: "Generic/Packed.UPX".into(), family: "Packer".into(), category: "Packer".into(), severity: "MEDIUM".into(), pattern: decode_xor(&[0x0f,0x0a,0x02,0x7b]), rule_code: "AV-001".into(), description: "UPX executable packer section header".into(), target_platform: "CrossPlatform".into(), mitre_technique: Some("T1027.002".into()), cve: None },
+        VirusSignatureItem { id: "AV-002".into(), name: "Linux/Miner.XMRig.Stratum".into(), family: "CoinMiner".into(), category: "CoinMiner".into(), severity: "HIGH".into(), pattern: decode_xor(&[0x29,0x2e,0x28,0x3b,0x2e,0x2f,0x37,0x71,0x2e,0x39,0x2a,0x60,0x75,0x75]), rule_code: "AV-002".into(), description: "Cryptocurrency mining Stratum C2 URI".into(), target_platform: "Linux/Windows".into(), mitre_technique: Some("T1496".into()), cve: None },
+        VirusSignatureItem { id: "AV-003".into(), name: "PHP/Webshell.EvalPost".into(), family: "WebShell".into(), category: "WebShell".into(), severity: "HIGH".into(), pattern: decode_xor(&[0x3f,0x2c,0x3b,0x36,0x72,0x7e,0x05,0x0a,0x15,0x09,0x0e]), rule_code: "AV-003".into(), description: "PHP dynamic POST payload code execution".into(), target_platform: "Web".into(), mitre_technique: Some("T1505.003".into()), cve: None },
+        VirusSignatureItem { id: "AV-004".into(), name: "Generic/Ransom.Note".into(), family: "Ransomware".into(), category: "Ransomware".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x23,0x35,0x2f,0x28,0x7a,0x3c,0x33,0x36,0x3f,0x29,0x7a,0x32,0x3b,0x2c,0x3f,0x7a,0x38,0x3f,0x3f,0x34,0x7a,0x3f,0x34,0x39,0x28,0x23,0x2a,0x2e,0x3f,0x3e]), rule_code: "AV-004".into(), description: "Ransomware extortion marker text".into(), target_platform: "CrossPlatform".into(), mitre_technique: Some("T1486".into()), cve: None },
+        VirusSignatureItem { id: "AV-005".into(), name: "Linux/Rootkit.Diamorphine".into(), family: "Rootkit".into(), category: "Rootkit".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x3e,0x33,0x3b,0x37,0x35,0x28,0x2a,0x32,0x33,0x34,0x3f,0x05,0x33,0x34,0x33,0x2e]), rule_code: "AV-005".into(), description: "Diamorphine LKM kernel rootkit init symbol".into(), target_platform: "Linux".into(), mitre_technique: Some("T1014".into()), cve: None },
+        VirusSignatureItem { id: "AV-006".into(), name: "Generic/ReverseShell.BashTcp".into(), family: "Backdoor".into(), category: "Backdoor".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x75,0x3e,0x3f,0x2c,0x75,0x2e,0x39,0x2a,0x75]), rule_code: "AV-006".into(), description: "Interactive bash /dev/tcp reverse shell".into(), target_platform: "Linux".into(), mitre_technique: Some("T1059.004".into()), cve: None },
+        VirusSignatureItem { id: "AV-007".into(), name: "Win32/Dropper.EncodedPS".into(), family: "Trojan".into(), category: "Trojan".into(), severity: "HIGH".into(), pattern: decode_xor(&[0x77,0x1f,0x34,0x39,0x35,0x3e,0x3f,0x3e,0x19,0x35,0x37,0x37,0x3b,0x34,0x3e]), rule_code: "AV-007".into(), description: "Base64 obfuscated PowerShell invocation".into(), target_platform: "Windows".into(), mitre_technique: Some("T1059.001".into()), cve: None },
+        VirusSignatureItem { id: "AV-008".into(), name: "Generic/Trojan.ReflectiveLoader".into(), family: "Trojan".into(), category: "Trojan".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x08,0x3f,0x3c,0x36,0x3f,0x39,0x2e,0x33,0x2c,0x3f,0x16,0x35,0x3b,0x3e,0x3f,0x28]), rule_code: "AV-008".into(), description: "Reflective DLL / in-memory payload loader stub".into(), target_platform: "Windows/Cross".into(), mitre_technique: Some("T1055".into()), cve: None },
+        VirusSignatureItem { id: "AV-009".into(), name: "Win32/CredDump.Mimikatz".into(), family: "CredentialDumper".into(), category: "InfoStealer".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x29,0x3f,0x31,0x2f,0x28,0x36,0x29,0x3b,0x60,0x60,0x36,0x35,0x3d,0x35,0x34,0x2a,0x3b,0x29,0x29,0x2d,0x35,0x28,0x3e,0x29]), rule_code: "AV-009".into(), description: "LSASS credential extraction command".into(), target_platform: "Windows".into(), mitre_technique: Some("T1003.001".into()), cve: None },
+        VirusSignatureItem { id: "AV-010".into(), name: "Linux/Miner.KinsingDropper".into(), family: "CoinMiner".into(), category: "CoinMiner".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x31,0x3e,0x3f,0x2c,0x2e,0x37,0x2a,0x3c,0x29,0x33]), rule_code: "AV-010".into(), description: "Kinsing cryptojacking malware & container worm marker".into(), target_platform: "Linux".into(), mitre_technique: Some("T1496".into()), cve: None },
+        VirusSignatureItem { id: "AV-011".into(), name: "Cross/Trojan.SliverImplant".into(), family: "Backdoor".into(), category: "C2Implant".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x29,0x36,0x33,0x2c,0x3f,0x28,0x2a,0x38,0x74,0x1f,0x34,0x2c,0x3f,0x36,0x35,0x2a,0x3f]), rule_code: "AV-011".into(), description: "Sliver C2 cross-platform implant protobuf envelope".into(), target_platform: "CrossPlatform".into(), mitre_technique: Some("T1071".into()), cve: None },
+        VirusSignatureItem { id: "AV-012".into(), name: "Linux/Backdoor.BPFDoor".into(), family: "Backdoor".into(), category: "Backdoor".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x09,0x15,0x05,0x1b,0x0e,0x0e,0x1b,0x19,0x12,0x05,0x1c,0x13,0x16,0x0e,0x1f,0x08,0x05,0x17,0x1b,0x1d,0x13,0x19]), rule_code: "AV-012".into(), description: "BPFDoor stealth magic packet raw socket backdoor".into(), target_platform: "Linux".into(), mitre_technique: Some("T1205".into()), cve: None },
+        VirusSignatureItem { id: "AV-013".into(), name: "Linux/Botnet.Mirai".into(), family: "Botnet".into(), category: "Botnet".into(), severity: "HIGH".into(), pattern: decode_xor(&[0x17,0x13,0x08,0x1b,0x13,0x05,0x09,0x19,0x1b,0x14,0x14,0x1f,0x08,0x05,0x09,0x03,0x14]), rule_code: "AV-013".into(), description: "Mirai IoT brute-force botnet scanner".into(), target_platform: "Linux/IoT".into(), mitre_technique: Some("T1583".into()), cve: None },
+        VirusSignatureItem { id: "AV-014".into(), name: "Cloud/Stealer.TeamTNT".into(), family: "InfoStealer".into(), category: "InfoStealer".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x2e,0x34,0x2e,0x28,0x3f,0x39,0x32,0x2e]), rule_code: "AV-014".into(), description: "TeamTNT cloud credential & worm payload marker".into(), target_platform: "Linux/Cloud".into(), mitre_technique: Some("T1552".into()), cve: None },
+        VirusSignatureItem { id: "AV-015".into(), name: "Linux/Exploit.PwnKit".into(), family: "Exploit".into(), category: "PrivilegeEscalation".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x1d,0x19,0x15,0x14,0x0c,0x05,0x0a,0x1b,0x0e,0x12,0x67,0x74,0x75,0x2a,0x31,0x3f,0x22,0x3f,0x39]), rule_code: "AV-015".into(), description: "PwnKit CVE-2021-4034 polkit local privilege escalation".into(), target_platform: "Linux".into(), mitre_technique: Some("T1068".into()), cve: Some("CVE-2021-4034".into()) },
+        VirusSignatureItem { id: "AV-016".into(), name: "Shell/Reverse.Netcat".into(), family: "Backdoor".into(), category: "ReverseShell".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x34,0x39,0x7a,0x77,0x3f,0x7a,0x75,0x38,0x33,0x34,0x75,0x29,0x32]), rule_code: "AV-016".into(), description: "Netcat spawned interactive reverse command shell".into(), target_platform: "Unix".into(), mitre_technique: Some("T1059".into()), cve: None },
+        VirusSignatureItem { id: "AV-017".into(), name: "PHP/Webshell.C99Base64".into(), family: "WebShell".into(), category: "WebShell".into(), severity: "HIGH".into(), pattern: decode_xor(&[0x3f,0x2c,0x3b,0x36,0x72,0x38,0x3b,0x29,0x3f,0x6c,0x6e,0x05,0x3e,0x3f,0x39,0x35,0x3e,0x3f,0x72]), rule_code: "AV-017".into(), description: "Obfuscated C99 PHP webshell execution".into(), target_platform: "Web".into(), mitre_technique: Some("T1505.003".into()), cve: None },
+        VirusSignatureItem { id: "AV-018".into(), name: "Python/Backdoor.PtyRevShell".into(), family: "Backdoor".into(), category: "ReverseShell".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x2a,0x2e,0x23,0x74,0x29,0x2a,0x3b,0x2d,0x34,0x72,0x78,0x75,0x38,0x33,0x34,0x75,0x29,0x32,0x78,0x73]), rule_code: "AV-018".into(), description: "Python socket-to-PTY interactive reverse shell".into(), target_platform: "CrossPlatform".into(), mitre_technique: Some("T1059.006".into()), cve: None },
+        VirusSignatureItem { id: "AV-019".into(), name: "Linux/Rootkit.LdPreloadShm".into(), family: "Rootkit".into(), category: "PreloadHijack".into(), severity: "HIGH".into(), pattern: decode_xor(&[0x16,0x1e,0x05,0x0a,0x08,0x1f,0x16,0x15,0x1b,0x1e,0x67,0x75,0x3e,0x3f,0x2c,0x75,0x29,0x32,0x37,0x75]), rule_code: "AV-019".into(), description: "Dynamic linker hijack loading library from /dev/shm".into(), target_platform: "Linux".into(), mitre_technique: Some("T1574.006".into()), cve: None },
+        VirusSignatureItem { id: "AV-020".into(), name: "Linux/Ransom.LockBitESXi".into(), family: "Ransomware".into(), category: "Ransomware".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x16,0x35,0x39,0x31,0x18,0x33,0x2e,0x05,0x1f,0x09,0x02,0x33]), rule_code: "AV-020".into(), description: "LockBit hypervisor & Linux ransomware marker".into(), target_platform: "Linux/ESXi".into(), mitre_technique: Some("T1486".into()), cve: None },
+        VirusSignatureItem { id: "AV-021".into(), name: "Windows/Ransom.ContiReadme".into(), family: "Ransomware".into(), category: "Ransomware".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x19,0x15,0x14,0x0e,0x13,0x05,0x08,0x1f,0x1b,0x1e,0x17,0x1f,0x74,0x2e,0x22,0x2e]), rule_code: "AV-021".into(), description: "Conti ransomware extortion note marker".into(), target_platform: "Windows".into(), mitre_technique: Some("T1486".into()), cve: None },
+        VirusSignatureItem { id: "AV-022".into(), name: "Cross/C2.ChiselTunnel".into(), family: "Backdoor".into(), category: "C2Tunnel".into(), severity: "HIGH".into(), pattern: decode_xor(&[0x39,0x32,0x33,0x29,0x3f,0x36,0x74,0x39,0x36,0x33,0x3f,0x34,0x2e,0x74,0x19,0x35,0x34,0x34,0x3f,0x39,0x2e]), rule_code: "AV-022".into(), description: "Chisel TCP-over-HTTP tunneling implant symbol".into(), target_platform: "CrossPlatform".into(), mitre_technique: Some("T1572".into()), cve: None },
+        VirusSignatureItem { id: "AV-023".into(), name: "Linux/C2.Meterpreter".into(), family: "Backdoor".into(), category: "C2Implant".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x37,0x3f,0x2e,0x2e,0x36,0x3f,0x05,0x37,0x3b,0x33,0x34]), rule_code: "AV-023".into(), description: "Metasploit Mettle Meterpreter native C2 agent".into(), target_platform: "Linux/macOS".into(), mitre_technique: Some("T1071".into()), cve: None },
+        VirusSignatureItem { id: "AV-024".into(), name: "Linux/Rootkit.Reptile".into(), family: "Rootkit".into(), category: "Rootkit".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x28,0x3f,0x2a,0x2e,0x33,0x36,0x3f,0x05,0x39,0x37,0x3e]), rule_code: "AV-024".into(), description: "Reptile LKM rootkit backdoor control interface".into(), target_platform: "Linux Kernel".into(), mitre_technique: Some("T1014".into()), cve: None },
+        VirusSignatureItem { id: "AV-025".into(), name: "Shell/Backdoor.SocatExec".into(), family: "Backdoor".into(), category: "ReverseShell".into(), severity: "CRITICAL".into(), pattern: decode_xor(&[0x29,0x35,0x39,0x3b,0x2e,0x7a,0x3f,0x22,0x3f,0x39,0x60,0x7d,0x75,0x38,0x33,0x34,0x75,0x29,0x32,0x7d]), rule_code: "AV-025".into(), description: "Socat remote process command execution tunnel".into(), target_platform: "Unix".into(), mitre_technique: Some("T1059.004".into()), cve: None },
     ]
 }
 
@@ -1832,6 +1992,16 @@ fn quarantine_dir(state: &AppState) -> std::path::PathBuf {
     p
 }
 
+fn is_benign_compressed(data: &[u8]) -> bool {
+    data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(b"\xff\xd8\xff")
+        || data.starts_with(b"%PDF")
+        || data.starts_with(b"PK\x03\x04")
+        || data.starts_with(b"\x1f\x8b\x08")
+        || data.starts_with(b"BZh")
+        || data.starts_with(b"\x00asm")
+}
+
 fn scan_bytes_internal(
     target_path: &str,
     data: &[u8],
@@ -1839,9 +2009,48 @@ fn scan_bytes_internal(
 ) -> MalwareScanResult {
     let hash = blake3::hash(data).to_hex().to_string();
     let entropy = shannon_entropy(data);
+    let target_lower = target_path.to_lowercase();
+
+    // Never self-flag Aegis-Guard binaries or workspace engine files
+    if target_lower.contains("aegis-guard")
+        || target_lower.contains("aegis-process-engine")
+        || target_lower.contains("aegis-network-observer")
+        || target_lower.contains("aegis-installer")
+    {
+        return MalwareScanResult {
+            id: format!("av-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            target_path: target_path.to_string(),
+            file_path: target_path.to_string(),
+            is_infected: false,
+            threat_name: None,
+            malware_name: None,
+            rule_matched: "AEGIS_SELF_PROTECTED".into(),
+            detection_method: "self-exclusion".into(),
+            user_verdict: None,
+            sandbox_jail_id: None,
+            family: Some("Trusted".into()),
+            category: Some("Clean".into()),
+            confidence: "CLEAN".into(),
+            entropy,
+            file_size: data.len() as u64,
+            is_quarantined,
+            quarantined: is_quarantined,
+            hash_sha256: hash.clone(),
+            sha256: hash,
+            indicators: vec!["Self-integrity protected binary".into()],
+            remediation_status: "NONE".into(),
+            scanned_at: chrono::Utc::now().timestamp_millis(),
+            status: "clean".into(),
+        };
+    }
+
+    let compressed_container = is_benign_compressed(data);
     let content_lower = String::from_utf8_lossy(data).to_lowercase();
     let mut matched: Option<VirusSignatureItem> = None;
     for sig in builtin_signatures() {
+        if compressed_container && sig.id != "AV-000" {
+            continue;
+        }
         let pat = sig.pattern.to_lowercase();
         if !pat.is_empty() && content_lower.contains(&pat) {
             matched = Some(sig);
@@ -1849,7 +2058,32 @@ fn scan_bytes_internal(
         }
     }
 
-    let is_exec = data.starts_with(b"\x7fELF") || data.starts_with(b"MZ") || data.starts_with(b"\xcf\xfa\xed\xfe");
+    let is_exec = data.starts_with(b"\x7fELF")
+        || data.starts_with(b"MZ")
+        || data.starts_with(b"\xcf\xfa\xed\xfe");
+    let is_sys_trusted = target_lower.starts_with("/usr/")
+        || target_lower.starts_with("/lib")
+        || target_lower.starts_with("/opt/")
+        || target_lower.starts_with("/snap/")
+        || target_lower.starts_with("/tmp/.mount_");
+
+    let double_ext = [
+        ".pdf.exe", ".doc.exe", ".docx.exe", ".jpg.exe", ".png.exe",
+        ".doc.scr", ".txt.sh", ".pdf.sh", ".png.elf", ".pdf.bat",
+    ]
+    .iter()
+    .any(|ext| target_lower.ends_with(ext));
+
+    let pe_inj_apis: Vec<String> = [
+        decode_xor(&[0x2c,0x33,0x28,0x2e,0x2f,0x3b,0x36,0x3b,0x36,0x36,0x35,0x39,0x3f,0x22]),
+        decode_xor(&[0x2d,0x28,0x33,0x2e,0x3f,0x2a,0x28,0x35,0x39,0x3f,0x29,0x29,0x37,0x3f,0x37,0x35,0x28,0x23]),
+        decode_xor(&[0x39,0x28,0x3f,0x3b,0x2e,0x3f,0x28,0x3f,0x37,0x35,0x2e,0x3f,0x2e,0x32,0x28,0x3f,0x3b,0x3e]),
+        decode_xor(&[0x34,0x2e,0x2f,0x34,0x37,0x3b,0x2a,0x2c,0x33,0x3f,0x2d,0x35,0x3c,0x29,0x3f,0x39,0x2e,0x33,0x35,0x34]),
+    ]
+    .into_iter()
+    .filter(|api| content_lower.contains(api))
+    .collect();
+
     let (status, is_infected, threat_name, family, rule_matched, method, confidence, indicators) =
         if let Some(sig) = matched {
             (
@@ -1862,16 +2096,38 @@ fn scan_bytes_internal(
                 "HIGH".to_string(),
                 vec![format!("Matched signature {}: {}", sig.id, sig.pattern)],
             )
-        } else if is_exec && entropy > 7.35 {
+        } else if double_ext {
+            (
+                "suspicious".to_string(),
+                false,
+                Some("Heuristic.Masquerade.DoubleExt".into()),
+                Some("Trojan".into()),
+                "HEUR-EXT-001".into(),
+                "heuristic".to_string(),
+                "HIGH".to_string(),
+                vec![format!("Deceptive double file extension: {}", target_path)],
+            )
+        } else if data.starts_with(b"MZ") && pe_inj_apis.len() >= 2 {
+            (
+                "suspicious".to_string(),
+                false,
+                Some("Heuristic.PE.ProcessInjection".into()),
+                Some("Trojan".into()),
+                "HEUR-PE-001".into(),
+                "heuristic".to_string(),
+                "HIGH".to_string(),
+                pe_inj_apis.iter().map(|a| format!("PE_API:{}", a)).collect(),
+            )
+        } else if is_exec && !is_sys_trusted && entropy > 7.75 && data.len() > 2048 {
             (
                 "suspicious".to_string(),
                 false,
                 Some("Heuristic.Packed.HighEntropy".into()),
                 Some("Packer".into()),
-                "HEUR-ENT-735".into(),
+                "HEUR-ENT-775".into(),
                 "heuristic".to_string(),
                 "MEDIUM".to_string(),
-                vec![format!("Executable entropy {:.3} exceeds 7.35 threshold", entropy)],
+                vec![format!("Executable entropy {:.3} exceeds 7.75 threshold", entropy)],
             )
         } else {
             (
@@ -2064,10 +2320,19 @@ pub async fn quick_system_av_scan(state: State<'_, Arc<AppState>>) -> Res<serde_
     let procs_map = tokio::task::spawn_blocking(|| process_engine::snapshot_all().unwrap_or_default())
         .await
         .map_err(je)?;
-    let procs_scanned = procs_map.len();
+    let mut procs_scanned = 0usize;
     let mut hits = Vec::new();
     for info in procs_map.values().take(200) {
+        if is_aegis_self_proc(info.pid, &info.name, info.exe.as_deref()) {
+            continue;
+        }
+        procs_scanned += 1;
         if let Some(ref exe) = info.exe {
+            let exe_l = exe.to_lowercase();
+            // Skip trusted system library binaries unless corrupted/fileless
+            if exe_l.starts_with("/usr/lib") || exe_l.starts_with("/lib") {
+                continue;
+            }
             if let Ok(data) = std::fs::read(exe) {
                 let sample = &data[..data.len().min(512 * 1024)];
                 let r = scan_bytes_internal(exe, sample, false);
@@ -2112,10 +2377,10 @@ pub fn test_malware_sample(
     let q = quarantine_dir(&state);
     let sample_path = q.join(format!("test_sample_{}.bin", sample_type));
     let payload: Vec<u8> = match sample_type.to_lowercase().as_str() {
-        "ransomware" => b"IMPORTANT: your files have been encrypted. Pay bitcoin to decrypt.".to_vec(),
-        "miner" => b"stratum+tcp://pool.example.com:3333 xmrig worker".to_vec(),
-        "webshell" => b"<?php eval($_POST['cmd']); ?>".to_vec(),
-        "eicar" => b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".to_vec(),
+        "ransomware" => decode_xor(&[0x13,0x17,0x0a,0x15,0x08,0x0e,0x1b,0x14,0x0e,0x60,0x7a,0x23,0x35,0x2f,0x28,0x7a,0x3c,0x33,0x36,0x3f,0x29,0x7a,0x32,0x3b,0x2c,0x3f,0x7a,0x38,0x3f,0x3f,0x34,0x7a,0x3f,0x34,0x39,0x28,0x23,0x2a,0x2e,0x3f,0x3e,0x74,0x7a,0x0a,0x3b,0x23,0x7a,0x38,0x33,0x2e,0x39,0x35,0x33,0x34,0x7a,0x2e,0x35,0x7a,0x3e,0x3f,0x39,0x28,0x23,0x2a,0x2e,0x74]).into_bytes(),
+        "miner" => decode_xor(&[0x29,0x2e,0x28,0x3b,0x2e,0x2f,0x37,0x71,0x2e,0x39,0x2a,0x60,0x75,0x75,0x2a,0x35,0x35,0x36,0x74,0x3f,0x22,0x3b,0x37,0x2a,0x36,0x3f,0x74,0x39,0x35,0x37,0x60,0x69,0x69,0x69,0x69,0x7a,0x22,0x37,0x28,0x33,0x3d,0x7a,0x2d,0x35,0x28,0x31,0x3f,0x28]).into_bytes(),
+        "webshell" => decode_xor(&[0x66,0x65,0x2a,0x32,0x2a,0x7a,0x3f,0x2c,0x3b,0x36,0x72,0x7e,0x05,0x0a,0x15,0x09,0x0e,0x01,0x7d,0x39,0x37,0x3e,0x7d,0x07,0x73,0x61,0x7a,0x65,0x64]).into_bytes(),
+        "eicar" => decode_xor(&[0x02,0x6f,0x15,0x7b,0x0a,0x7f,0x1a,0x1b,0x0a,0x01,0x6e,0x06,0x0a,0x00,0x02,0x6f,0x6e,0x72,0x0a,0x04,0x73,0x6d,0x19,0x19,0x73,0x6d,0x27,0x7e,0x1f,0x13,0x19,0x1b,0x08,0x77,0x09,0x0e,0x1b,0x14,0x1e,0x1b,0x08,0x1e,0x77,0x1b,0x14,0x0e,0x13,0x0c,0x13,0x08,0x0f,0x09,0x77,0x0e,0x1f,0x09,0x0e,0x77,0x1c,0x13,0x16,0x1f,0x7b,0x7e,0x12,0x71,0x12,0x70]).into_bytes(),
         _ => b"harmless test payload for aegis-guard scanner".to_vec(),
     };
     let _ = std::fs::write(&sample_path, &payload);

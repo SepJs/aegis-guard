@@ -15,12 +15,53 @@ const OBFUSCATION_PATTERNS: &[&str] = &[
     ">${ifs}", "${ifs}", "downloadstring", "invoke-expression", "bypass -enc", "hidden -enc"
 ];
 
+const BENIGN_DESKTOP_DAEMONS: &[&str] = &[
+    "gnome-shell", "gnome-session", "gnome-session-binary", "gnome-session-ctl",
+    "gnome-keyring-daemon", "gnome-terminal-server", "mutter", "xwayland", "xorg",
+    "kwin_x11", "kwin_wayland", "plasmashell", "kded5", "kded6",
+    "systemd", "systemd-journald", "systemd-udevd", "systemd-logind", "systemd-resolved",
+    "dbus-daemon", "dbus-broker", "dbus-launch",
+    "pipewire", "pipewire-pulse", "wireplumber", "pulseaudio",
+    "gdm", "gdm3", "gdm-session-worker", "sddm", "lightdm", "polkitd",
+    "at-spi-bus-launcher", "at-spi2-registryd", "dconf-service", "ibus-daemon",
+];
+
+fn is_exempt_proc(proc: &ProcInfo) -> bool {
+    if proc.pid == std::process::id() {
+        return true;
+    }
+    let name_lower = proc.name.to_lowercase();
+    let exe_lower = proc.exe.as_deref().unwrap_or("").to_lowercase();
+    if name_lower.contains("aegis-guard")
+        || name_lower.contains("aegis_guard")
+        || name_lower.contains("aegis-process-engine")
+        || name_lower.contains("aegis-network-observer")
+        || name_lower.contains("aegis-installer")
+        || exe_lower.contains("aegis-guard")
+        || exe_lower.contains("aegis-process-engine")
+        || exe_lower.starts_with("/tmp/.mount_")
+    {
+        return true;
+    }
+    if BENIGN_DESKTOP_DAEMONS.contains(&name_lower.as_str())
+        || name_lower.starts_with("gsd-")
+        || name_lower.starts_with("gvfs")
+        || name_lower.starts_with("xdg-")
+    {
+        return true;
+    }
+    false
+}
+
 pub struct PathRuleEngine;
 
 impl PathRuleEngine {
     pub fn new() -> Self { Self }
 
     pub fn evaluate(&self, proc: &ProcInfo, known: &HashMap<u32, ProcInfo>) -> Option<AnomalyDetail> {
+        if is_exempt_proc(proc) {
+            return None;
+        }
         let ancestors = self.build_ancestors(proc.ppid, known);
         if let Some(d) = self.path_001(proc, &ancestors) { return Some(d); }
         if let Some(d) = self.path_002(proc, &ancestors) { return Some(d); }
@@ -34,6 +75,9 @@ impl PathRuleEngine {
 
     fn path_001(&self, proc: &ProcInfo, ancestors: &[u32]) -> Option<AnomalyDetail> {
         let exe = proc.exe.as_deref()?;
+        if exe.starts_with("/tmp/.mount_") {
+            return None;
+        }
         let name_lower = proc.name.to_lowercase();
         if matches!(name_lower.as_str(), "node"|"tsx"|"vite"|"npm"|"npx"|"cargo"|"go"|"pip"|"pip3"|"esbuild"|"rustc"|"gcc") {
             return None;
@@ -63,6 +107,9 @@ impl PathRuleEngine {
 
     fn path_004(&self, proc: &ProcInfo, ancestors: &[u32]) -> Option<AnomalyDetail> {
         let exe = proc.exe.as_deref()?;
+        if exe.starts_with("/tmp/.mount_") {
+            return None;
+        }
         let has_traversal = exe.contains("/../") || exe.contains("/./");
         let hidden_in_tmp = FORBIDDEN_EXEC_DIRS.iter().any(|&d| exe.starts_with(d))
             && exe.split('/').any(|seg| seg.starts_with('.') && seg.len() > 1 && !SAFE_DOT_SEGMENTS.contains(&seg));
@@ -114,10 +161,21 @@ impl PathRuleEngine {
         let ld_preload = env.iter().find(|line| line.starts_with("LD_PRELOAD="))?;
         let value = ld_preload.trim_start_matches("LD_PRELOAD=");
         if value.is_empty() { return None; }
+        // Only flag LD_PRELOAD pointing to volatile/untrusted writable paths or hidden shared libs
+        let suspicious = value.split([':', ' ']).filter(|s| !s.is_empty()).any(|lib| {
+            let l = lib.to_lowercase();
+            let base = l.rsplit('/').next().unwrap_or("");
+            l.starts_with("/tmp/")
+                || l.starts_with("/dev/shm/")
+                || l.starts_with("/var/tmp/")
+                || l.starts_with("/run/user/")
+                || (base.starts_with('.') && l.ends_with(".so"))
+        });
+        if !suspicious { return None; }
         Some(AnomalyDetail {
             rule: "ENV-001".into(), confidence: Confidence::High,
             priority_tier: "P2".into(), risk_score: 80,
-            reason: format!("Process '{}' (pid {}) has LD_PRELOAD set to '{}'.", proc.name, proc.pid, truncate(value, 80)),
+            reason: format!("Process '{}' (pid {}) has volatile/untrusted LD_PRELOAD set to '{}'.", proc.name, proc.pid, truncate(value, 80)),
             parent_exe: None, ancestors: ancestors.to_vec(),
         })
     }
@@ -126,8 +184,9 @@ impl PathRuleEngine {
         let env = read_environ(proc.pid)?;
         let path_var = env.iter().find(|line| line.starts_with("PATH="))?;
         let value = path_var.trim_start_matches("PATH=");
+        // Note: Do NOT match empty segments (trailing ':' in distro login PATH) to avoid desktop session false positives
         let bad: Vec<&str> = value.split(':').filter(|seg| {
-            *seg == "." || seg.is_empty() || seg.starts_with("/tmp") || seg.starts_with("/var/tmp") || seg.starts_with("/dev/shm")
+            *seg == "." || seg.starts_with("/tmp") || seg.starts_with("/var/tmp") || seg.starts_with("/dev/shm")
         }).collect();
         if bad.is_empty() { return None; }
         Some(AnomalyDetail {

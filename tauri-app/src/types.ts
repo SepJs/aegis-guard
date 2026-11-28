@@ -503,6 +503,16 @@ export interface IocMatch {
   context: string;
 }
 
+export interface ThreatIntelFeedEntry {
+  id?: string;
+  ioc: string;
+  kind: string;
+  feed: string;
+  threat_type: string;
+  confidence: number;
+  added_ts?: number;
+}
+
 export interface SnmpCounters {
   ip_in_receives: number;
   ip_out_requests: number;

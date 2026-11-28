@@ -13,6 +13,7 @@ import SandboxPanel from "./components/SandboxPanel";
 import AnomalyBanner from "./components/AnomalyBanner";
 import InstallModal from "./components/InstallModal";
 import SettingsPanel from "./components/SettingsPanel";
+import { DownloadIcon } from "./components/Icons";
 import { ProcessStoreContext, processReducer, initialStore, useProcessStore } from "./store/processStore";
 import { useIpc } from "./hooks/useIpc";
 
@@ -41,71 +42,88 @@ const VIEW_TITLES: Record<View, string> = {
 
 function AppShell() {
   const [view, setView] = useState<View>("processes");
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
   const { store } = useProcessStore();
   useIpc();
 
   return (
     <div className="app-shell">
-      <Sidebar active={view} setActive={setView} />
+      <Sidebar active={view} setActive={setView} isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+      {sidebarOpen && (
+        <button
+          type="button"
+          className="sidebar-backdrop"
+          aria-label="Close navigation menu"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
       <div className="app-main">
         <header className="topbar">
           <div className="topbar-id">
+            <button
+              type="button"
+              className="mobile-menu-btn"
+              aria-label="Toggle navigation"
+              aria-expanded={sidebarOpen}
+              onClick={() => setSidebarOpen((v) => !v)}
+            >
+              ☰
+            </button>
             <span>{VIEW_TITLES[view]}</span>
-            <span style={{ color: "var(--tx3)" }}>·</span>
+            <span className="topbar-clock-sep" style={{ color: "var(--tx3)" }}>·</span>
             <Clock />
           </div>
 
-          <div className="tb-stat">
-            Procs <span>{store.nodes.size}</span>
-          </div>
+          <div className="topbar-metrics">
+            <span className="topbar-metric">
+              Procs <strong>{store.nodes.size}</strong>
+            </span>
 
-          {store.systemMetrics && (
-            <>
-              <div className="tb-stat">
-                CPU{" "}
-                <span style={{ color: store.systemMetrics.cpu_pct >= 80 ? "var(--redl)" : "var(--teall)" }}>
-                  {store.systemMetrics.cpu_pct.toFixed(1)}%
+            {store.systemMetrics && (
+              <>
+                <span className="topbar-sep" />
+                <span className="topbar-metric">
+                  CPU{" "}
+                  <strong style={{ color: store.systemMetrics.cpu_pct >= 80 ? "var(--redl)" : "var(--teall)" }}>
+                    {store.systemMetrics.cpu_pct.toFixed(1)}%
+                  </strong>
                 </span>
-              </div>
-              <div className="tb-stat">
-                RAM{" "}
-                <span style={{ color: store.systemMetrics.mem_pct >= 85 ? "var(--amberl)" : "var(--vl)" }}>
-                  {store.systemMetrics.mem_used_mb} MB ({store.systemMetrics.mem_pct.toFixed(0)}%)
+                <span className="topbar-sep" />
+                <span className="topbar-metric">
+                  RAM{" "}
+                  <strong style={{ color: store.systemMetrics.mem_pct >= 85 ? "var(--amberl)" : "var(--vl)" }}>
+                    {store.systemMetrics.mem_used_mb} MB ({store.systemMetrics.mem_pct.toFixed(0)}%)
+                  </strong>
                 </span>
-              </div>
-            </>
-          )}
+              </>
+            )}
 
-          <div className="tb-stat">
-            Threats <span style={{ color: store.openCount > 0 ? "var(--redl)" : "var(--teall)" }}>{store.openCount}</span>
-          </div>
+            <span className="topbar-sep" />
+            <span className="topbar-metric">
+              Threats{" "}
+              <strong style={{ color: store.openCount > 0 ? "var(--redl)" : "var(--teall)" }}>
+                {store.openCount}
+              </strong>
+            </span>
 
-          <div
-            className="tb-stat"
-            style={{
-              borderColor: store.ipcConnected ? "rgba(13,148,136,0.45)" : "rgba(217,119,6,0.45)",
-            }}
-          >
-            Kernel{" "}
-            <span style={{ color: store.ipcConnected ? "var(--teall)" : "var(--amberl)" }}>
-              {store.ipcConnected ? (store.ipcTransport === "tauri" ? "Native IPC" : "Live /proc") : "Connecting"}
+            <span className="topbar-sep" />
+            <span className="topbar-metric">
+              Kernel{" "}
+              <strong style={{ color: store.ipcConnected ? "var(--teall)" : "var(--amberl)" }}>
+                {store.ipcConnected ? (store.ipcTransport === "tauri" ? "Native IPC" : "Live /proc") : "Connecting"}
+              </strong>
             </span>
           </div>
 
           <button
             id="btn-open-install-modal"
             type="button"
-            className="sm-btn"
+            className="topbar-cta"
             onClick={() => setShowInstallModal(true)}
-            style={{
-              background: "rgba(13,148,136,0.14)",
-              color: "var(--teall)",
-              borderColor: "var(--teal)",
-              fontWeight: 600,
-            }}
           >
-            Install CLI / Desktop
+            <DownloadIcon size={13} />
+            <span>Install CLI / Desktop</span>
           </button>
         </header>
 

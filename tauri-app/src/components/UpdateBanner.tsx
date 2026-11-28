@@ -8,13 +8,13 @@ export default function UpdateBanner() {
   const [checking, setChecking] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [dismissed, setDismissed] = useState(false);
+  const [dismissed, setDismissed] = useState(true);
   const [autoUpdate, setAutoUpdate] = useState(true);
 
   useEffect(() => {
     const unsub = listen<UpdateInfo>("update-available", (ev) => {
       setInfo(ev.payload);
-      setDismissed(false);
+      if (ev.payload?.update_available) setDismissed(false);
     });
 
     invoke<UpdateInfo>("check_update")
@@ -22,6 +22,7 @@ export default function UpdateBanner() {
         if (r) {
           setInfo(r);
           if (r.auto_update_enabled !== undefined) setAutoUpdate(r.auto_update_enabled);
+          if (r.update_available) setDismissed(false);
         }
       })
       .catch(() => {});
@@ -61,7 +62,8 @@ export default function UpdateBanner() {
         release_notes: "Latest security signatures active.",
         auto_update_enabled: autoUpdate,
       });
-      setTimeout(() => setInfo(null), 3500);
+      setDismissed(false);
+      setTimeout(() => setDismissed(true), 3500);
     } finally {
       setChecking(false);
     }
@@ -105,20 +107,13 @@ export default function UpdateBanner() {
   if (info && !dismissed) {
     const hasUpdate = info.update_available;
     return (
-      <div
-        className={`update-banner ${hasUpdate ? "" : "update-banner--ok"}`}
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: 6,
-        }}
-      >
+      <div className={`update-banner ${hasUpdate ? "" : "update-banner--ok"}`}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
           <div style={{ display: "flex", flexDirection: "column" }}>
-            <span style={{ fontWeight: 700, fontSize: 10, color: hasUpdate ? "var(--vl)" : "var(--teall)" }}>
+            <span style={{ fontWeight: 700, fontSize: 11, color: hasUpdate ? "var(--vl)" : "var(--teall)" }}>
               {hasUpdate ? `Update Available (${info.latest_version})` : `Up to Date (v${info.current_version || "1.2.0"})`}
             </span>
-            <span style={{ fontSize: 9, color: "var(--tx2)", fontFamily: "var(--mono)" }}>
+            <span style={{ fontSize: 10, color: "var(--tx2)", fontFamily: "var(--mono)" }}>
               v{info.current_version || "1.2.0"} · {info.engine_version || "4.6.0-LINUX"}
             </span>
           </div>
@@ -133,7 +128,7 @@ export default function UpdateBanner() {
         </div>
 
         {hasUpdate && info.release_notes && (
-          <div style={{ fontSize: 10, color: "var(--tx1)", lineHeight: 1.35 }}>
+          <div style={{ fontSize: 10.5, color: "var(--tx1)", lineHeight: 1.4 }}>
             {info.release_notes}
           </div>
         )}
@@ -144,7 +139,7 @@ export default function UpdateBanner() {
             className="btn-primary"
             onClick={handleApplyUpdate}
             disabled={downloading}
-            style={{ width: "100%", padding: "5px 8px", fontSize: 10 }}
+            style={{ width: "100%", height: 28, fontSize: 11 }}
           >
             {downloading ? `Reloading ${progress}%` : "Reload Signatures"}
           </button>
@@ -155,7 +150,7 @@ export default function UpdateBanner() {
             type="button"
             onClick={toggleAutoUpdate}
             style={{
-              fontSize: 9,
+              fontSize: 10,
               fontFamily: "var(--mono)",
               color: autoUpdate ? "var(--teall)" : "var(--amberl)",
             }}
@@ -166,7 +161,7 @@ export default function UpdateBanner() {
             type="button"
             onClick={checkNow}
             disabled={checking}
-            style={{ fontSize: 9, fontFamily: "var(--mono)", color: "var(--tx2)" }}
+            style={{ fontSize: 10, fontFamily: "var(--mono)", color: "var(--tx2)" }}
           >
             {checking ? "Checking…" : "Check now"}
           </button>
@@ -176,20 +171,21 @@ export default function UpdateBanner() {
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "0 2px" }}>
-        <span style={{ fontSize: 9, fontFamily: "var(--mono)", color: "var(--tx2)" }}>v1.2.0 · 4.6.0</span>
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <div className="sidebar-meta-line">
+        <span>v{info?.current_version || "1.2.0"} · 4.6.0</span>
         <button
           type="button"
           onClick={toggleAutoUpdate}
           title="Toggle automatic threat feed updates"
           style={{
-            fontSize: 9,
+            fontSize: 10,
             fontFamily: "var(--mono)",
+            fontWeight: 600,
             color: autoUpdate ? "var(--teall)" : "var(--amberl)",
           }}
         >
-          {autoUpdate ? "AUTO: ON" : "AUTO: OFF"}
+          {autoUpdate ? "AUTO ON" : "AUTO OFF"}
         </button>
       </div>
       <button

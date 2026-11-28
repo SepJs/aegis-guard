@@ -23,7 +23,7 @@ const LOLBINS: &[&str] = &[
 ];
 
 const SUSPICIOUS_PATH_MARKERS: &[&str] = &[
-    "/tmp/", "/dev/shm/", "/var/tmp/", "/run/user/",
+    "/tmp/", "/dev/shm/", "/var/tmp/",
     "\\temp\\", "\\tmp\\", "appdata\\local\\temp", "\\downloads\\"
 ];
 const OFFICE_NAMES: &[&str] = &[
@@ -34,6 +34,43 @@ const INTERPRETER_NAMES: &[&str] = &[
     "bash","sh","dash","zsh","python3","python","perl","ruby","node","nodejs","php","lua","tclsh","wish",
     "powershell","powershell.exe","cmd","cmd.exe","cscript","cscript.exe","wscript","wscript.exe"
 ];
+
+const BENIGN_DESKTOP_DAEMONS: &[&str] = &[
+    "gnome-shell", "gnome-session", "gnome-session-binary", "gnome-session-ctl",
+    "gnome-keyring-daemon", "gnome-terminal-server", "mutter", "xwayland", "xorg",
+    "kwin_x11", "kwin_wayland", "plasmashell", "kded5", "kded6",
+    "systemd", "systemd-journald", "systemd-udevd", "systemd-logind", "systemd-resolved",
+    "dbus-daemon", "dbus-broker", "dbus-launch",
+    "pipewire", "pipewire-pulse", "wireplumber", "pulseaudio",
+    "gdm", "gdm3", "gdm-session-worker", "sddm", "lightdm", "polkitd",
+    "at-spi-bus-launcher", "at-spi2-registryd", "dconf-service", "ibus-daemon",
+];
+
+fn is_exempt_proc(child: &ProcInfo, child_name: &str) -> bool {
+    if child.pid == std::process::id() {
+        return true;
+    }
+    let exe_lower = child.exe.as_deref().unwrap_or("").to_lowercase();
+    if child_name.contains("aegis-guard")
+        || child_name.contains("aegis_guard")
+        || child_name.contains("aegis-process-engine")
+        || child_name.contains("aegis-network-observer")
+        || child_name.contains("aegis-installer")
+        || exe_lower.contains("aegis-guard")
+        || exe_lower.contains("aegis-process-engine")
+        || exe_lower.starts_with("/tmp/.mount_")
+    {
+        return true;
+    }
+    if BENIGN_DESKTOP_DAEMONS.contains(&child_name)
+        || child_name.starts_with("gsd-")
+        || child_name.starts_with("gvfs")
+        || child_name.starts_with("xdg-")
+    {
+        return true;
+    }
+    false
+}
 
 #[derive(Clone)]
 pub struct RuleEngine {
@@ -55,22 +92,24 @@ impl RuleEngine {
 
     pub fn evaluate(&self, child: &ProcInfo, known: &HashMap<u32, ProcInfo>) -> Option<AnomalyDetail> {
         let child_name = child.name.to_lowercase();
+        if is_exempt_proc(child, &child_name) {
+            return None;
+        }
         let parent = known.get(&child.ppid);
         let parent_name = parent.map(|p| p.name.to_lowercase()).unwrap_or_default();
         let ancestors = self.build_ancestors(child.ppid, known);
 
-        // High-confidence first (noise rules PAR-004/007/008 suppressed standalone)
+        // High-confidence first (noise rules PAR-004/006/007/008 suppressed standalone)
         if let Some(d) = self.par_001(&child_name, &parent_name, &parent, &ancestors) { return Some(d); }
         if let Some(d) = self.par_003(&child_name, &parent_name, &parent, &ancestors) { return Some(d); }
-        if let Some(d) = self.par_012(child, &child_name, &parent_name, &ancestors) { return Some(d); } // reverse shell patterns
-        if let Some(d) = self.par_009(child, &child_name, &ancestors) { return Some(d); } // suspicious path
-        if let Some(d) = self.par_010(child, &child_name, &parent_name, &ancestors) { return Some(d); } // LOLBin abuse
-        if let Some(d) = self.par_011(child, &child_name, &ancestors) { return Some(d); } // encoded / base64 launch
+        if let Some(d) = self.par_012(child, &child_name, &parent_name, &ancestors) { return Some(d); }
+        if let Some(d) = self.par_009(child, &child_name, &ancestors) { return Some(d); }
+        if let Some(d) = self.par_010(child, &child_name, &parent_name, &ancestors) { return Some(d); }
+        if let Some(d) = self.par_011(child, &child_name, &ancestors) { return Some(d); }
         if let Some(d) = self.par_002(&child_name, &ancestors, known) { return Some(d); }
         if let Some(d) = self.par_005(child, &ancestors) { return Some(d); }
-        if let Some(d) = self.par_006(child, &child_name, &ancestors) { return Some(d); }
-        if let Some(d) = self.par_013(child, &child_name, &ancestors) { return Some(d); } // hidden / double-extension
-        if let Some(d) = self.par_014(child, &child_name, &parent_name, &parent, &ancestors) { return Some(d); } // true user->root escalation
+        if let Some(d) = self.par_013(child, &child_name, &ancestors) { return Some(d); }
+        if let Some(d) = self.par_014(child, &child_name, &parent_name, &parent, &ancestors) { return Some(d); }
         None
     }
 
@@ -85,7 +124,6 @@ impl RuleEngine {
     }
 
     fn par_002(&self, child_name: &str, ancestors: &[u32], known: &HashMap<u32, ProcInfo>) -> Option<AnomalyDetail> {
-        // Only flag raw offensive/pivot socket tools inside SSH chains, never standard curl/git/python/node
         if !matches!(child_name, "nc" | "ncat" | "netcat" | "nmap" | "socat" | "telnet") {
             return None;
         }
@@ -121,8 +159,7 @@ impl RuleEngine {
         let exe = child.exe.as_deref()?;
         if !exe.ends_with(" (deleted)") { return None; }
         let lower = exe.to_lowercase();
-        // Routine OS / app updates under /usr, /opt, /var/lib should not trigger High/Medium security alerts
-        if !SUSPICIOUS_PATH_MARKERS.iter().any(|m| lower.contains(m)) {
+        if lower.starts_with("/tmp/.mount_") || !SUSPICIOUS_PATH_MARKERS.iter().any(|m| lower.contains(m)) {
             return None;
         }
         Some(AnomalyDetail {
@@ -133,23 +170,12 @@ impl RuleEngine {
         })
     }
 
-    fn par_006(&self, child: &ProcInfo, child_name: &str, ancestors: &[u32]) -> Option<AnomalyDetail> {
-        if !self.shells.contains(child_name) || child.ppid != 1 { return None; }
-        let tty = std::fs::read_link(format!("/proc/{}/fd/0", child.pid)).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        if tty.starts_with("/dev/pts") || tty.starts_with("/dev/tty") { return None; }
-        // Container entrypoints /pid1 shells often lack PTY fd0
-        if child.pid <= 20 { return None; }
-        Some(AnomalyDetail {
-            rule: "PAR-006".into(), confidence: Confidence::Low,
-            priority_tier: "P4".into(), risk_score: 28,
-            reason: format!("Headless shell '{}' (pid {}) reparented to init (PID 1) with no controlling terminal.", child_name, child.pid),
-            parent_exe: None, ancestors: ancestors.to_vec(),
-        })
-    }
-
     /// PAR-009: Executable launched from suspicious world-writable paths (/tmp, /dev/shm, Temp, Downloads)
     fn par_009(&self, child: &ProcInfo, child_name: &str, ancestors: &[u32]) -> Option<AnomalyDetail> {
         let exe = child.exe.as_deref()?.to_lowercase();
+        if exe.starts_with("/tmp/.mount_") {
+            return None;
+        }
         let is_sus_path = SUSPICIOUS_PATH_MARKERS.iter().any(|m| exe.contains(m));
         if !is_sus_path { return None; }
         if matches!(child_name, "apt" | "apt-get" | "dpkg" | "yum" | "dnf" | "pacman" | "zypper" | "pip" | "pip3" | "npm" | "npx" | "cargo" | "go" | "node" | "tsx" | "vite" | "esbuild" | "rustc") {
@@ -223,6 +249,9 @@ impl RuleEngine {
     /// PAR-013: Hidden binary masquerading in temp paths or deceptive double extensions
     fn par_013(&self, child: &ProcInfo, child_name: &str, ancestors: &[u32]) -> Option<AnomalyDetail> {
         let exe = child.exe.as_deref()?.to_lowercase();
+        if exe.starts_with("/tmp/.mount_") {
+            return None;
+        }
         let basename = exe.rsplit('/').next().unwrap_or("");
         if basename.starts_with('.') && SUSPICIOUS_PATH_MARKERS.iter().any(|m| exe.contains(m)) {
             return Some(AnomalyDetail {

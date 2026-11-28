@@ -38,8 +38,8 @@ done
 
 echo -e "${VIOLET}${BOLD}"
 echo "  ┌─────────────────────────────────────────────┐"
-echo "  │             AEGIS-GUARD v1.2.0              │"
-echo "  │    Endpoint Security & Network IDS Suite    │"
+echo "  │                              AEGIS-GUARD v1.2.0                                      │"
+echo "  │          Endpoint Security & Network IDS Suite               │"
 echo "  └─────────────────────────────────────────────┘"
 echo -e "${RESET}"
 
@@ -57,6 +57,7 @@ for candidate in \
     "/usr/local/bin/aegis-guard-bin" \
     "${HOME}/.local/bin/aegis-guard-bin" \
     "/usr/local/bin/Aegis-Guard" \
+    "/usr/bin/Aegis-Guard" \
     "${SCRIPT_DIR}/target/release/Aegis-Guard" \
     "${SCRIPT_DIR}/tauri-app/src-tauri/target/release/Aegis-Guard" \
     "/Applications/Aegis-Guard.app/Contents/MacOS/Aegis-Guard"; do
@@ -89,7 +90,7 @@ export AEGIS_SOCKET="${AEGIS_SOCKET:-$SOCKET_DIR/aegis-proc.sock}"
 # Start optional Go Packet Observer when binary exists
 if [ "${AEGIS_NET:-1}" = "1" ]; then
     OBSERVER_BIN=""
-    for c in "/usr/local/bin/aegis-network-observer" "${SCRIPT_DIR}/target/aegis-network-observer" "${SCRIPT_DIR}/target/release/aegis-network-observer"; do
+    for c in "/usr/local/bin/aegis-network-observer" "/usr/bin/aegis-network-observer" "${SCRIPT_DIR}/target/aegis-network-observer" "${SCRIPT_DIR}/target/release/aegis-network-observer"; do
         [ -x "$c" ] && OBSERVER_BIN="$c" && break
     done
     if [ -z "$OBSERVER_BIN" ] && command -v go &>/dev/null && [ -d "network-observer" ]; then
@@ -105,7 +106,7 @@ fi
 
 # Start optional Rust process-engine daemon when binary exists
 PROC_BIN=""
-for c in "/usr/local/bin/aegis-process-engine" "${SCRIPT_DIR}/target/release/aegis-process-engine"; do
+for c in "/usr/local/bin/aegis-process-engine" "/usr/bin/aegis-process-engine" "${SCRIPT_DIR}/target/release/aegis-process-engine"; do
     [ -x "$c" ] && PROC_BIN="$c" && break
 done
 if [ -n "$PROC_BIN" ]; then
