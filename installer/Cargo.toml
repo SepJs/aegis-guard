@@ -10,6 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow     = "1"
-gtk        = { version = "0.18", features = ["v3_24"] }
-gdk-pixbuf = "0.18"
-glib       = "0.18"
+gtk        = { version = "0.19", features = ["v3_24"] }
+gdk-pixbuf = "0.22"
+glib       = "0.22"
