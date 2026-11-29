@@ -39,7 +39,7 @@
       "icons/icon.ico"
     ],
     "copyright": "Copyright © 2026 Aegis-Guard Contributors",
-    "category": "Security",
+    "category": "Utility",
     "shortDescription": "Real-time endpoint & network defense",
     "longDescription": "Aegis-Guard is a native endpoint detection and response suite with process lineage monitoring, Shannon entropy forensics, network attack observation, isolated malware sandbox, and cryptographic audit trails.",
     "windows": {

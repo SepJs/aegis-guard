@@ -89,7 +89,7 @@ jobs:
 
       - name: Install JS dependencies and build frontend
         run: |
-          npm install --no-audit --no-fund
+          npm install --no-audit --no-fund --ignore-scripts
           npm --prefix tauri-app install --no-audit --no-fund
           npm run build
 
@@ -124,10 +124,11 @@ jobs:
           fi
 
       - name: Build Tauri Linux Desktop Bundles (.deb, .rpm, .AppImage)
+        working-directory: tauri-app
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
-        run: npm --prefix tauri-app run tauri build -- --bundles deb,rpm,appimage
+        run: node ./node_modules/@tauri-apps/cli/tauri.js build --bundles deb,rpm,appimage
 
       - name: Package Arch Linux (.pkg.tar.zst), Portable Bundles & Collect Linux Packages
         run: |
@@ -268,7 +269,7 @@ jobs:
 
       - name: Install JS dependencies and build frontend
         run: |
-          npm install --no-audit --no-fund
+          npm install --no-audit --no-fund --ignore-scripts
           npm --prefix tauri-app install --no-audit --no-fund
           npm run build
 
@@ -298,9 +299,10 @@ jobs:
           tar -czf "release-assets/aegis-installer-gtk-macos-${ARCH_TAG}.tar.gz" -C target/release aegis-installer
 
       - name: Build Tauri Universal macOS Desktop Bundles (.dmg + .app)
+        working-directory: tauri-app
         env:
           CI: "true"
-        run: npm --prefix tauri-app run tauri build -- --target universal-apple-darwin --bundles dmg,app
+        run: node ./node_modules/@tauri-apps/cli/tauri.js build --target universal-apple-darwin --bundles dmg,app
 
       - name: Collect macOS Bundles & Package Portable Archive
         run: |
@@ -374,10 +376,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install JS dependencies and build frontend
+        shell: pwsh
         run: |
+          npm install --no-audit --no-fund --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { throw "root npm install failed" }
+          Push-Location tauri-app
           npm install --no-audit --no-fund
-          npm --prefix tauri-app install --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "tauri-app npm install failed" }
+          Pop-Location
           npm run build
+          if ($LASTEXITCODE -ne 0) { throw "frontend build failed" }
 
       - name: Build Go Network Observer (windows-amd64 & windows-arm64)
         shell: pwsh
@@ -419,8 +427,12 @@ jobs:
       - name: Build Tauri Desktop Bundles (x64 NSIS/.msi + optional arm64 binary)
         shell: pwsh
         run: |
-          npm --prefix tauri-app run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis,msi
-          if ($LASTEXITCODE -ne 0) { throw "Tauri x64 build failed" }
+          Push-Location tauri-app
+          node ./node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis,msi
+          if ($LASTEXITCODE -ne 0) {
+            Pop-Location
+            throw "Tauri x64 build failed"
+          }
 
           $arm64Cl = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio" -Recurse -Filter cl.exe -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match 'Hostx64\\arm64\\cl\.exe$' } |
@@ -430,10 +442,11 @@ jobs:
             Select-Object -First 1
           if ($arm64Cl -and $arm64Lib) {
             Write-Host "Found MSVC ARM64 toolchain ($($arm64Cl.FullName)); building windows-arm64 desktop binary..."
-            npm --prefix tauri-app run tauri build -- --target aarch64-pc-windows-msvc --no-bundle
+            node ./node_modules/@tauri-apps/cli/tauri.js build --target aarch64-pc-windows-msvc --no-bundle
           } else {
             Write-Warning "MSVC ARM64 C/C++ toolchain not preinstalled on runner; skipping native arm64 desktop binary (arm64 network-observer will still be packaged)."
           }
+          Pop-Location
 
       - name: Setup MSYS2 GTK3 toolchain
         uses: msys2/setup-msys2@v2
@@ -473,7 +486,9 @@ jobs:
             find pkg-win-gtk/lib/gdk-pixbuf-2.0 -type f -name '*.dll' -exec ldd {} +
           } | grep -i '/mingw64/bin/' | awk '{print $3}' | sort -u | xargs -r -I{} cp -u "{}" pkg-win-gtk/
           for dll in /mingw64/bin/librsvg-*.dll /mingw64/bin/libxml2-*.dll /mingw64/bin/libgdk_pixbuf-*.dll /mingw64/bin/libbrotli*.dll /mingw64/bin/gspawn-win64-helper*.exe; do
-            [ -f "$dll" ] && cp -u "$dll" pkg-win-gtk/
+            if [ -f "$dll" ]; then
+              cp -u "$dll" pkg-win-gtk/
+            fi
           done
           if command -v gdk-pixbuf-query-loaders.exe >/dev/null 2>&1; then
             LOADER_DIR=$(find pkg-win-gtk/lib/gdk-pixbuf-2.0 -type d -name loaders | head -n1)
