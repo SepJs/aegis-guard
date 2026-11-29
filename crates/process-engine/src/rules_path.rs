@@ -1,11 +1,22 @@
 use std::collections::HashMap;
 use crate::models::{AnomalyDetail, Confidence, ProcInfo};
 
-const FORBIDDEN_EXEC_DIRS: &[&str] = &[
-    "/tmp/", "/var/tmp/", "/dev/shm/",
-    "\\AppData\\Local\\Temp", "\\Windows\\Temp", "\\Users\\Public",
-    "/appdata/local/temp", "/windows/temp", "/users/public"
+const FORBIDDEN_UNIX_PREFIXES: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/"];
+const FORBIDDEN_WIN_MARKERS: &[&str] = &[
+    "\\appdata\\local\\temp\\",
+    "\\windows\\temp\\",
+    "\\users\\public\\",
+    "/appdata/local/temp/",
+    "/windows/temp/",
+    "/users/public/",
 ];
+
+fn match_forbidden_dir(exe_lower: &str) -> Option<&'static str> {
+    if let Some(&prefix) = FORBIDDEN_UNIX_PREFIXES.iter().find(|&&p| exe_lower.starts_with(p)) {
+        return Some(prefix);
+    }
+    FORBIDDEN_WIN_MARKERS.iter().copied().find(|&m| exe_lower.contains(m))
+}
 const SAFE_DOT_SEGMENTS: &[&str] = &[
     ".venv", ".nvm", ".cargo", ".npm", ".local", ".cache", ".rustup",
     ".vscode-server", ".config", ".pyenv", ".pnpm", ".bun", ".yarn",
@@ -75,15 +86,16 @@ impl PathRuleEngine {
 
     fn path_001(&self, proc: &ProcInfo, ancestors: &[u32]) -> Option<AnomalyDetail> {
         let exe = proc.exe.as_deref()?;
-        if exe.starts_with("/tmp/.mount_") {
+        let exe_lower = exe.to_lowercase();
+        if exe_lower.starts_with("/tmp/.mount_") {
             return None;
         }
         let name_lower = proc.name.to_lowercase();
         if matches!(name_lower.as_str(), "node"|"tsx"|"vite"|"npm"|"npx"|"cargo"|"go"|"pip"|"pip3"|"esbuild"|"rustc"|"gcc") {
             return None;
         }
-        let dir = FORBIDDEN_EXEC_DIRS.iter().find(|&&d| exe.starts_with(d))?;
-        let in_shm = *dir == "/dev/shm/";
+        let dir = match_forbidden_dir(&exe_lower)?;
+        let in_shm = dir == "/dev/shm/";
         Some(AnomalyDetail {
             rule: "PATH-001".into(),
             confidence: if in_shm { Confidence::High } else { Confidence::Low },
@@ -107,12 +119,18 @@ impl PathRuleEngine {
 
     fn path_004(&self, proc: &ProcInfo, ancestors: &[u32]) -> Option<AnomalyDetail> {
         let exe = proc.exe.as_deref()?;
-        if exe.starts_with("/tmp/.mount_") {
+        let exe_lower = exe.to_lowercase();
+        if exe_lower.starts_with("/tmp/.mount_") {
             return None;
         }
-        let has_traversal = exe.contains("/../") || exe.contains("/./");
-        let hidden_in_tmp = FORBIDDEN_EXEC_DIRS.iter().any(|&d| exe.starts_with(d))
-            && exe.split('/').any(|seg| seg.starts_with('.') && seg.len() > 1 && !SAFE_DOT_SEGMENTS.contains(&seg));
+        let has_traversal = exe.contains("/../")
+            || exe.contains("/./")
+            || exe.contains("\\..\\")
+            || exe.contains("\\.\\");
+        let hidden_in_tmp = match_forbidden_dir(&exe_lower).is_some()
+            && exe_lower
+                .split(['/', '\\'])
+                .any(|seg| seg.starts_with('.') && seg.len() > 1 && !SAFE_DOT_SEGMENTS.contains(&seg));
         if !has_traversal && !hidden_in_tmp { return None; }
         Some(AnomalyDetail {
             rule: "PATH-004".into(), confidence: Confidence::Medium,

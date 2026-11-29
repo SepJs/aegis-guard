@@ -222,18 +222,27 @@ fn build_installer_window(app: &gtk::Application, default_mode: InstallMode) {
     let badge_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let node_badge = if env_info.has_node {
         format!("Node {}", env_info.node_version)
+    } else if env_info.has_prebuilt {
+        "Standalone Bundle".to_string()
     } else {
         "Node.js Missing (Required)".to_string()
     };
-    badge_row.pack_start(&make_badge(&node_badge, env_info.has_node), false, false, 0);
+    badge_row.pack_start(
+        &make_badge(&node_badge, env_info.has_node || env_info.has_prebuilt),
+        false,
+        false,
+        0,
+    );
     badge_row.pack_start(
         &make_badge(
-            if env_info.has_cargo {
+            if env_info.has_prebuilt {
+                "Prebuilt Suite Ready"
+            } else if env_info.has_cargo {
                 "Rust / Cargo Ready"
             } else {
                 "Rust Absent (Console Mode)"
             },
-            env_info.has_cargo,
+            env_info.has_cargo || env_info.has_prebuilt,
         ),
         false,
         false,
@@ -241,12 +250,12 @@ fn build_installer_window(app: &gtk::Application, default_mode: InstallMode) {
     );
     badge_row.pack_start(
         &make_badge(
-            if env_info.has_go {
+            if env_info.has_go || env_info.has_prebuilt {
                 "Go Observer Ready"
             } else {
                 "Go Optional"
             },
-            env_info.has_go,
+            env_info.has_go || env_info.has_prebuilt,
         ),
         false,
         false,
@@ -255,7 +264,7 @@ fn build_installer_window(app: &gtk::Application, default_mode: InstallMode) {
     badge_row.pack_start(
         &make_badge(
             if env_info.local_repo.is_some() {
-                "Local Repo Detected"
+                "Local Workspace Detected"
             } else {
                 "Remote GitHub Clone"
             },
@@ -283,7 +292,7 @@ fn build_installer_window(app: &gtk::Application, default_mode: InstallMode) {
         &radio_desktop,
         "Web & Console Server Mode (Express + SSE UI on http://127.0.0.1:3000 + CLI 'aegis-guard')",
     );
-    if default_mode == InstallMode::Console || !env_info.has_cargo {
+    if default_mode == InstallMode::Console || (!env_info.has_cargo && !env_info.has_prebuilt) {
         radio_console.set_active(true);
     } else {
         radio_desktop.set_active(true);

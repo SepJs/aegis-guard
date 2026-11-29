@@ -79,32 +79,60 @@ if ($SourceRoot -and (Test-Path "$SourceRoot\..\package.json")) {
 try { icacls $SourceRoot /grant "Users:(OI)(CI)M" /T /Q | Out-Null } catch {}
 Write-Host "[+] Working source directory: $SourceRoot" -ForegroundColor Green
 
-# 4. Verify Toolchains
-$hasCargo = Get-Command cargo -ErrorAction SilentlyContinue
-$hasGo    = Get-Command go -ErrorAction SilentlyContinue
-$hasNode  = Get-Command node -ErrorAction SilentlyContinue
-$hasNpm   = Get-Command npm -ErrorAction SilentlyContinue
+# 4. Verify Toolchains or Prebuilt Bundle
+$hasCargo    = Get-Command cargo -ErrorAction SilentlyContinue
+$hasGo       = Get-Command go -ErrorAction SilentlyContinue
+$hasNode     = Get-Command node -ErrorAction SilentlyContinue
+$hasNpm      = Get-Command npm -ErrorAction SilentlyContinue
+$hasPrebuilt = (Test-Path "$SourceRoot\Aegis-Guard.exe") -or (Test-Path "$SourceRoot\target\release\Aegis-Guard.exe")
 
-if (-not $hasNode -or -not $hasNpm) {
-    Write-Host "[!] Node.js 20+ and npm are required. Install from https://nodejs.org and retry." -ForegroundColor Red
+if ((-not $hasNode -or -not $hasNpm) -and (-not $hasPrebuilt)) {
+    Write-Host "[!] Node.js 20+ and npm are required when installing from source. Install from https://nodejs.org or use a portable release ZIP." -ForegroundColor Red
     exit 1
 }
-Write-Host "  [+] Node/NPM: $(node --version) / npm $(npm --version)" -ForegroundColor Green
+if ($hasNode -and $hasNpm) {
+    Write-Host "  [+] Node/NPM: $(node --version) / npm $(npm --version)" -ForegroundColor Green
+} else {
+    Write-Host "  [+] Prebuilt Windows native binaries detected; Node/npm optional." -ForegroundColor Green
+}
 
-# 5. Build Web Dashboard & Server Dependencies
-Write-Host "`n[*] Step 1/4: Installing npm dependencies and building UI..." -ForegroundColor Cyan
-Push-Location $SourceRoot
-try {
-    cmd /c "npm install --no-audit --no-fund"
-    cmd /c "npm run build"
-    Write-Host "[+] Web dashboard bundle ready." -ForegroundColor Green
-} finally {
-    Pop-Location
+# Copy any prebuilt release executables & UI bundle first
+foreach ($exe in @("Aegis-Guard.exe", "aegis-process-engine.exe", "aegis-network-observer.exe", "aegis-installer.exe")) {
+    foreach ($cand in @("$SourceRoot\$exe", "$SourceRoot\target\release\$exe", "$SourceRoot\target\$exe")) {
+        if (Test-Path $cand) {
+            Copy-Item $cand "$InstallRoot\$exe" -Force
+            break
+        }
+    }
+}
+if (Test-Path "$SourceRoot\dist\index.html") {
+    Copy-Item "$SourceRoot\dist" "$InstallRoot\dist" -Recurse -Force
+}
+
+# 5. Build Web Dashboard & Server Dependencies (when Node.js available & needed)
+Write-Host "`n[*] Step 1/4: Preparing web dashboard & Node dependencies..." -ForegroundColor Cyan
+if ($hasNode -and $hasNpm -and (Test-Path "$SourceRoot\package.json")) {
+    Push-Location $SourceRoot
+    try {
+        if (-not (Test-Path "$SourceRoot\node_modules")) {
+            cmd /c "npm install --no-audit --no-fund"
+        }
+        if (-not (Test-Path "$SourceRoot\dist\index.html")) {
+            cmd /c "npm run build"
+        }
+        Write-Host "[+] Web dashboard bundle ready." -ForegroundColor Green
+    } finally {
+        Pop-Location
+    }
+} elseif ($hasPrebuilt) {
+    Write-Host "[*] Using prebuilt dashboard & native executable suite." -ForegroundColor Green
 }
 
 # 6. Build Go Network Observer
-Write-Host "`n[*] Step 2/4: Building Go Network Observer (IDS)..." -ForegroundColor Cyan
-if ($hasGo -and (Test-Path "$SourceRoot\network-observer")) {
+Write-Host "`n[*] Step 2/4: Preparing Go Network Observer (IDS)..." -ForegroundColor Cyan
+if (Test-Path "$InstallRoot\aegis-network-observer.exe") {
+    Write-Host "[+] Prebuilt: $InstallRoot\aegis-network-observer.exe" -ForegroundColor Green
+} elseif ($hasGo -and (Test-Path "$SourceRoot\network-observer")) {
     Push-Location "$SourceRoot\network-observer"
     try {
         $env:CGO_ENABLED = "0"
@@ -121,19 +149,25 @@ if ($hasGo -and (Test-Path "$SourceRoot\network-observer")) {
 }
 
 # 7. Build Native Rust Binaries (Desktop + Process Engine + Optional GTK Installer)
-Write-Host "`n[*] Step 3/4: Building Native Rust Engines (Optional if Rust installed)..." -ForegroundColor Cyan
-if (-not $ConsoleOnly -and $hasCargo) {
+Write-Host "`n[*] Step 3/4: Preparing Native Rust Engines..." -ForegroundColor Cyan
+if (-not $ConsoleOnly -and (Test-Path "$InstallRoot\Aegis-Guard.exe") -and (Test-Path "$InstallRoot\aegis-process-engine.exe")) {
+    Write-Host "[+] Prebuilt native Rust binaries ready in $InstallRoot." -ForegroundColor Green
+} elseif (-not $ConsoleOnly -and $hasCargo) {
     Push-Location $SourceRoot
     try {
-        cargo build --release -p process-engine
-        if (Test-Path "$SourceRoot\target\release\aegis-process-engine.exe") {
-            Copy-Item "$SourceRoot\target\release\aegis-process-engine.exe" "$InstallRoot\aegis-process-engine.exe" -Force
-            Write-Host "[+] Installed: $InstallRoot\aegis-process-engine.exe" -ForegroundColor Green
+        if (-not (Test-Path "$InstallRoot\aegis-process-engine.exe")) {
+            cargo build --release -p process-engine
+            if (Test-Path "$SourceRoot\target\release\aegis-process-engine.exe") {
+                Copy-Item "$SourceRoot\target\release\aegis-process-engine.exe" "$InstallRoot\aegis-process-engine.exe" -Force
+                Write-Host "[+] Installed: $InstallRoot\aegis-process-engine.exe" -ForegroundColor Green
+            }
         }
-        cargo build --release -p aegis-guard
-        if (Test-Path "$SourceRoot\target\release\Aegis-Guard.exe") {
-            Copy-Item "$SourceRoot\target\release\Aegis-Guard.exe" "$InstallRoot\Aegis-Guard.exe" -Force
-            Write-Host "[+] Installed: $InstallRoot\Aegis-Guard.exe" -ForegroundColor Green
+        if (-not (Test-Path "$InstallRoot\Aegis-Guard.exe")) {
+            cargo build --release -p aegis-guard
+            if (Test-Path "$SourceRoot\target\release\Aegis-Guard.exe") {
+                Copy-Item "$SourceRoot\target\release\Aegis-Guard.exe" "$InstallRoot\Aegis-Guard.exe" -Force
+                Write-Host "[+] Installed: $InstallRoot\Aegis-Guard.exe" -ForegroundColor Green
+            }
         }
         if ((Get-Command pkg-config -ErrorAction SilentlyContinue)) {
             cmd /c "pkg-config --exists gtk+-3.0 2>nul"
@@ -176,11 +210,11 @@ $desktopScript = @"
 set "AEGIS_SOCKET=127.0.0.1:50054"
 set "AEGIS_NET=1"
 set "AEGIS_DATA_DIR=$DataRoot"
-if exist "%~dp0aegis-process-engine.exe" start "Aegis-Process-Engine" /min "%~dp0aegis-process-engine.exe"
-if exist "%~dp0aegis-network-observer.exe" start "Aegis-Network-Observer" /min "%~dp0aegis-network-observer.exe"
 if exist "%~dp0Aegis-Guard.exe" (
     start "" "%~dp0Aegis-Guard.exe"
 ) else (
+    if exist "%~dp0aegis-process-engine.exe" start "Aegis-Process-Engine" /min "%~dp0aegis-process-engine.exe"
+    if exist "%~dp0aegis-network-observer.exe" start "Aegis-Network-Observer" /min "%~dp0aegis-network-observer.exe"
     call "%~dp0aegis-guard.cmd"
 )
 "@

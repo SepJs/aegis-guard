@@ -45,6 +45,7 @@ pub async fn run(state: Arc<AppState>, app: AppHandle) {
         match TcpStream::connect(NET_BRIDGE_ADDR).await {
             Ok(stream) => {
                 info!("net bridge: connected to network-observer");
+                crate::set_go_bridge_connected(true);
                 let mut reader = BufReader::new(stream);
                 loop {
                     let mut len_buf = [0u8; 4];
@@ -58,8 +59,12 @@ pub async fn run(state: Arc<AppState>, app: AppHandle) {
                         Err(e) => warn!("net bridge: decode error: {}", e),
                     }
                 }
+                crate::set_go_bridge_connected(false);
             }
-            Err(e) => debug!("net bridge: connection failed: {} — retry in {}ms", e, RECONNECT_DELAY_MS),
+            Err(e) => {
+                crate::set_go_bridge_connected(false);
+                debug!("net bridge: connection failed: {} — retry in {}ms", e, RECONNECT_DELAY_MS);
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(RECONNECT_DELAY_MS)).await;
     }

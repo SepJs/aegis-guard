@@ -54,6 +54,7 @@ trap cleanup INT TERM EXIT
 # Locate prebuilt desktop binary if installed
 DESKTOP_BIN=""
 for candidate in \
+    "${SCRIPT_DIR}/Aegis-Guard" \
     "/usr/local/bin/aegis-guard-bin" \
     "${HOME}/.local/bin/aegis-guard-bin" \
     "/usr/local/bin/Aegis-Guard" \
@@ -90,7 +91,7 @@ export AEGIS_SOCKET="${AEGIS_SOCKET:-$SOCKET_DIR/aegis-proc.sock}"
 # Start optional Go Packet Observer when binary exists
 if [ "${AEGIS_NET:-1}" = "1" ]; then
     OBSERVER_BIN=""
-    for c in "/usr/local/bin/aegis-network-observer" "/usr/bin/aegis-network-observer" "${SCRIPT_DIR}/target/aegis-network-observer" "${SCRIPT_DIR}/target/release/aegis-network-observer"; do
+    for c in "${SCRIPT_DIR}/aegis-network-observer" "/usr/local/bin/aegis-network-observer" "/usr/bin/aegis-network-observer" "${SCRIPT_DIR}/target/aegis-network-observer" "${SCRIPT_DIR}/target/release/aegis-network-observer"; do
         [ -x "$c" ] && OBSERVER_BIN="$c" && break
     done
     if [ -z "$OBSERVER_BIN" ] && command -v go &>/dev/null && [ -d "network-observer" ]; then
@@ -100,19 +101,21 @@ if [ "${AEGIS_NET:-1}" = "1" ]; then
     if [ -n "$OBSERVER_BIN" ]; then
         AEGIS_LOG="${AEGIS_LOG:-info}" "$OBSERVER_BIN" > /tmp/aegis-observer.log 2>&1 &
         OBSERVER_PID=$!
+        export AEGIS_MANAGED_DAEMONS=1
         echo -e "  ${GREEN}✓${RESET} Go packet observer started (pid $OBSERVER_PID)"
     fi
 fi
 
 # Start optional Rust process-engine daemon when binary exists
 PROC_BIN=""
-for c in "/usr/local/bin/aegis-process-engine" "/usr/bin/aegis-process-engine" "${SCRIPT_DIR}/target/release/aegis-process-engine"; do
+for c in "${SCRIPT_DIR}/aegis-process-engine" "/usr/local/bin/aegis-process-engine" "/usr/bin/aegis-process-engine" "${SCRIPT_DIR}/target/release/aegis-process-engine"; do
     [ -x "$c" ] && PROC_BIN="$c" && break
 done
 if [ -n "$PROC_BIN" ]; then
     AEGIS_LOG="${AEGIS_LOG:-info}" AEGIS_SOCKET="$AEGIS_SOCKET" \
         "$PROC_BIN" > /tmp/aegis-engine.log 2>&1 &
     ENGINE_PID=$!
+    export AEGIS_MANAGED_DAEMONS=1
     echo -e "  ${GREEN}✓${RESET} Rust process-engine started (pid $ENGINE_PID)"
 fi
 

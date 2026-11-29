@@ -59,40 +59,122 @@ func (m *Monitor) Run(ctx context.Context) {
 }
 
 func readProcNetDevTotals() (uint64, uint64) {
-	f, err := os.Open("/proc/net/dev")
-	if err != nil { return 0, 0 }
-	defer f.Close()
-	var totalRx, totalTx uint64
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		idx := strings.Index(line, ":")
-		if idx < 0 { continue }
-		fields := strings.Fields(line[idx+1:])
-		if len(fields) >= 9 {
-			rx, _ := strconv.ParseUint(fields[0], 10, 64)
-			tx, _ := strconv.ParseUint(fields[8], 10, 64)
-			totalRx += rx
-			totalTx += tx
+	switch runtime.GOOS {
+	case "linux":
+		f, err := os.Open("/proc/net/dev")
+		if err != nil { return 0, 0 }
+		defer f.Close()
+		var totalRx, totalTx uint64
+		scanner := bufio.NewScanner(f)
+		for scanner.Scan() {
+			line := scanner.Text()
+			idx := strings.Index(line, ":")
+			if idx < 0 { continue }
+			fields := strings.Fields(line[idx+1:])
+			if len(fields) >= 9 {
+				rx, _ := strconv.ParseUint(fields[0], 10, 64)
+				tx, _ := strconv.ParseUint(fields[8], 10, 64)
+				totalRx += rx
+				totalTx += tx
+			}
+		}
+		return totalTx, totalRx
+	case "darwin":
+		out, err := exec.Command("netstat", "-ib").Output()
+		if err != nil { return 0, 0 }
+		var totalRx, totalTx uint64
+		seen := make(map[string]bool)
+		scanner := bufio.NewScanner(strings.NewReader(string(out)))
+		scanner.Scan()
+		for scanner.Scan() {
+			fields := strings.Fields(scanner.Text())
+			if len(fields) < 10 { continue }
+			iface := fields[0]
+			if strings.HasPrefix(iface, "lo") || seen[iface] { continue }
+			if strings.HasPrefix(fields[2], "<Link#") {
+				seen[iface] = true
+				rx, _ := strconv.ParseUint(fields[6], 10, 64)
+				tx, _ := strconv.ParseUint(fields[9], 10, 64)
+				totalRx += rx
+				totalTx += tx
+			}
+		}
+		return totalTx, totalRx
+	case "windows":
+		out, err := exec.Command("netstat", "-e").Output()
+		if err != nil { return 0, 0 }
+		scanner := bufio.NewScanner(strings.NewReader(string(out)))
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if strings.HasPrefix(line, "Bytes") {
+				fields := strings.Fields(line)
+				if len(fields) >= 3 {
+					rx, _ := strconv.ParseUint(fields[1], 10, 64)
+					tx, _ := strconv.ParseUint(fields[2], 10, 64)
+					return tx, rx
+				}
+			}
 		}
 	}
-	return totalTx, totalRx
+	return 0, 0
 }
 
 func readProcNetArp() []inspector.ArpSample {
-	f, err := os.Open("/proc/net/arp")
-	if err != nil { return nil }
-	defer f.Close()
-	var out []inspector.ArpSample
-	scanner := bufio.NewScanner(f)
-	scanner.Scan()
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) >= 6 {
-			out = append(out, inspector.ArpSample{IP: fields[0], Flags: fields[2], HWAddr: fields[3], Device: fields[5]})
+	switch runtime.GOOS {
+	case "linux":
+		f, err := os.Open("/proc/net/arp")
+		if err != nil { return nil }
+		defer f.Close()
+		var out []inspector.ArpSample
+		scanner := bufio.NewScanner(f)
+		scanner.Scan()
+		for scanner.Scan() {
+			fields := strings.Fields(scanner.Text())
+			if len(fields) >= 6 {
+				out = append(out, inspector.ArpSample{IP: fields[0], Flags: fields[2], HWAddr: fields[3], Device: fields[5]})
+			}
 		}
+		return out
+	case "darwin":
+		outBytes, err := exec.Command("arp", "-an").Output()
+		if err != nil { return nil }
+		var out []inspector.ArpSample
+		scanner := bufio.NewScanner(strings.NewReader(string(outBytes)))
+		for scanner.Scan() {
+			line := scanner.Text()
+			lpar := strings.Index(line, "(")
+			rpar := strings.Index(line, ")")
+			atIdx := strings.Index(line, " at ")
+			onIdx := strings.Index(line, " on ")
+			if lpar >= 0 && rpar > lpar && atIdx > rpar {
+				ip := line[lpar+1 : rpar]
+				rest := line[atIdx+4:]
+				mac := strings.Fields(rest)[0]
+				dev := ""
+				if onIdx > atIdx {
+					devFields := strings.Fields(line[onIdx+4:])
+					if len(devFields) > 0 { dev = devFields[0] }
+				}
+				if mac != "(incomplete)" {
+					out = append(out, inspector.ArpSample{IP: ip, Flags: "0x2", HWAddr: mac, Device: dev})
+				}
+			}
+		}
+		return out
+	case "windows":
+		outBytes, err := exec.Command("arp", "-a").Output()
+		if err != nil { return nil }
+		var out []inspector.ArpSample
+		scanner := bufio.NewScanner(strings.NewReader(string(outBytes)))
+		for scanner.Scan() {
+			fields := strings.Fields(scanner.Text())
+			if len(fields) >= 3 && net.ParseIP(fields[0]) != nil && strings.Contains(fields[1], "-") {
+				out = append(out, inspector.ArpSample{IP: fields[0], Flags: fields[2], HWAddr: strings.ReplaceAll(fields[1], "-", ":"), Device: "eth"})
+			}
+		}
+		return out
 	}
-	return out
+	return nil
 }
 
 func (m *Monitor) poll() {
@@ -262,7 +344,7 @@ func (m *Monitor) snapshotWindows() (map[uint64]ProcessConn, error) {
 	procMap := getWindowsProcMap()
 	result := make(map[uint64]ProcessConn)
 
-	cmd := exec.Command("netstat", "-ano", "-p", "tcp")
+	cmd := exec.Command("netstat", "-ano")
 	output, err := cmd.Output()
 	if err != nil {
 		return result, nil
@@ -272,16 +354,24 @@ func (m *Monitor) snapshotWindows() (map[uint64]ProcessConn, error) {
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		fields := strings.Fields(line)
-		if len(fields) < 5 || (fields[0] != "TCP" && fields[0] != "UDP") {
+		if len(fields) < 4 {
+			continue
+		}
+		protoUpper := strings.ToUpper(fields[0])
+		if protoUpper != "TCP" && protoUpper != "UDP" {
 			continue
 		}
 		localIP, localPort := parseHostPort(fields[1])
 		remoteIP, remotePort := parseHostPort(fields[2])
-		state := fields[3]
-		pidStr := fields[4]
-		if len(fields) == 4 && fields[0] == "UDP" {
-			pidStr = fields[3]
+		var state, pidStr string
+		if protoUpper == "UDP" {
 			state = "UDP"
+			pidStr = fields[3]
+		} else if len(fields) >= 5 {
+			state = fields[3]
+			pidStr = fields[4]
+		} else {
+			continue
 		}
 		pid64, err := strconv.ParseUint(pidStr, 10, 32)
 		if err != nil || pid64 == 0 {
@@ -293,14 +383,18 @@ func (m *Monitor) snapshotWindows() (map[uint64]ProcessConn, error) {
 			procName = fmt.Sprintf("pid-%d", pid)
 		}
 
-		h := uint64(localPort)<<32 | uint64(remotePort)<<16 | uint64(pid&0xFFFF)
+		protoTag := uint64(0)
+		if protoUpper == "UDP" {
+			protoTag = 1
+		}
+		h := (protoTag << 56) | uint64(localPort)<<32 | uint64(remotePort)<<16 | uint64(pid&0xFFFF)
 		conn := Connection{
 			Inode:      h,
 			LocalIP:    localIP,
 			LocalPort:  localPort,
 			RemoteIP:   remoteIP,
 			RemotePort: remotePort,
-			Protocol:   strings.ToLower(fields[0]),
+			Protocol:   strings.ToLower(protoUpper),
 			State:      state,
 			UID:        1000,
 		}
@@ -314,17 +408,26 @@ func (m *Monitor) snapshotWindows() (map[uint64]ProcessConn, error) {
 }
 
 func parseHostPort(s string) (net.IP, uint16) {
-	s = strings.TrimPrefix(s, "[")
-	s = strings.TrimSuffix(s, "]")
 	idx := strings.LastIndex(s, ":")
 	if idx == -1 {
 		return net.IPv4(0, 0, 0, 0), 0
 	}
-	ipStr := s[:idx]
-	portStr := s[idx+1:]
+	ipStr := strings.TrimSpace(s[:idx])
+	ipStr = strings.TrimPrefix(ipStr, "[")
+	ipStr = strings.TrimSuffix(ipStr, "]")
+	if zi := strings.Index(ipStr, "%"); zi >= 0 {
+		ipStr = ipStr[:zi]
+	}
+	portStr := strings.TrimSpace(s[idx+1:])
+	if ipStr == "" || ipStr == "*" {
+		ipStr = "0.0.0.0"
+	}
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
 		ip = net.IPv4(0, 0, 0, 0)
+	}
+	if portStr == "*" {
+		return ip, 0
 	}
 	p, _ := strconv.ParseUint(portStr, 10, 16)
 	return ip, uint16(p)
@@ -384,9 +487,25 @@ func parseAddr(s string) (net.IP, uint16) {
 	if len(parts) != 2 { return net.IPv4(0, 0, 0, 0), 0 }
 	portVal, _ := strconv.ParseUint(parts[1], 16, 16)
 	ipHex, err := hex.DecodeString(parts[0])
-	if err != nil || len(ipHex) < 4 { return net.IPv4(0, 0, 0, 0), uint16(portVal) }
-	ip := net.IPv4(ipHex[3], ipHex[2], ipHex[1], ipHex[0])
-	return ip, uint16(portVal)
+	if err != nil { return net.IPv4(0, 0, 0, 0), uint16(portVal) }
+	if len(ipHex) == 4 {
+		return net.IPv4(ipHex[3], ipHex[2], ipHex[1], ipHex[0]), uint16(portVal)
+	}
+	if len(ipHex) == 16 {
+		ip16 := make(net.IP, net.IPv6len)
+		for w := 0; w < 4; w++ {
+			base := w * 4
+			ip16[base] = ipHex[base+3]
+			ip16[base+1] = ipHex[base+2]
+			ip16[base+2] = ipHex[base+1]
+			ip16[base+3] = ipHex[base]
+		}
+		if v4 := ip16.To4(); v4 != nil {
+			return v4, uint16(portVal)
+		}
+		return ip16, uint16(portVal)
+	}
+	return net.IPv4(0, 0, 0, 0), uint16(portVal)
 }
 
 func readProcName(pid uint32) string {

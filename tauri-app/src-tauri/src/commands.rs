@@ -397,6 +397,70 @@ fn read_linux_cpu_totals() -> (u64, u64) {
     (0, 0)
 }
 
+#[cfg(windows)]
+struct WinSysStatsCache {
+    last: Option<Instant>,
+    total_kb: u64,
+    free_kb: u64,
+    cpu_pct: f64,
+}
+
+#[cfg(windows)]
+static WIN_SYS_CACHE: OnceLock<Mutex<WinSysStatsCache>> = OnceLock::new();
+
+#[cfg(windows)]
+fn read_win_sys_stats() -> (u64, u64, f64) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let cell = WIN_SYS_CACHE.get_or_init(|| {
+        Mutex::new(WinSysStatsCache {
+            last: None,
+            total_kb: 8 * 1024 * 1024,
+            free_kb: 4 * 1024 * 1024,
+            cpu_pct: 0.0,
+        })
+    });
+    if let Ok(mut guard) = cell.lock() {
+        let stale = guard
+            .last
+            .map(|t| t.elapsed().as_millis() >= 2500)
+            .unwrap_or(true);
+        if stale {
+            if let Ok(out) = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$os=Get-CimInstance Win32_OperatingSystem;$cpu=Get-CimInstance Win32_Processor|Measure-Object -Property LoadPercentage -Average;Write-Output ($os.TotalVisibleMemorySize.ToString()+' '+$os.FreePhysicalMemory.ToString()+' '+[int]$cpu.Average)",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    let parts: Vec<&str> = s.split_whitespace().collect();
+                    if parts.len() >= 3 {
+                        if let Ok(tot) = parts[0].parse::<u64>() {
+                            if tot > 0 {
+                                guard.total_kb = tot;
+                            }
+                        }
+                        if let Ok(free) = parts[1].parse::<u64>() {
+                            guard.free_kb = free.min(guard.total_kb);
+                        }
+                        if let Ok(cpu) = parts[2].parse::<f64>() {
+                            guard.cpu_pct = cpu.clamp(0.0, 100.0);
+                        }
+                    }
+                }
+            }
+            guard.last = Some(Instant::now());
+        }
+        return (guard.total_kb, guard.free_kb, guard.cpu_pct);
+    }
+    (8 * 1024 * 1024, 4 * 1024 * 1024, 0.0)
+}
+
 fn sample_host_cpu(map: &HashMap<u32, process_engine::ProcInfo>) -> (f64, HashMap<u32, f32>) {
     #[cfg(target_os = "linux")]
     {
@@ -459,6 +523,16 @@ fn sample_host_cpu(map: &HashMap<u32, process_engine::ProcInfo>) -> (f64, HashMa
             sum += info.cpu_pct as f64;
             proc_cpus.insert(pid, rounded);
         }
+        #[cfg(windows)]
+        let sys = {
+            let (_, _, win_cpu) = read_win_sys_stats();
+            if win_cpu > 0.0 {
+                win_cpu
+            } else {
+                (sum / cores).clamp(0.0, 100.0)
+            }
+        };
+        #[cfg(not(windows))]
         let sys = (sum / cores).clamp(0.0, 100.0);
         (sys, proc_cpus)
     }
@@ -701,10 +775,52 @@ fn read_host_mem_and_load() -> (u64, u64, f64, f64, f64) {
                 total_kb = bytes / 1024;
             }
         }
-        let avail_kb = total_kb / 2;
-        return (total_kb, avail_kb, 0.5, 0.4, 0.3);
+        let mut avail_kb = total_kb / 2;
+        if let Ok(out) = std::process::Command::new("vm_stat").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut page_size: u64 = 4096;
+            let mut free_pages: u64 = 0;
+            for line in text.lines() {
+                if let Some(rest) = line.split("page size of ").nth(1) {
+                    if let Some(sz) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                        page_size = sz;
+                    }
+                } else if line.starts_with("Pages free:")
+                    || line.starts_with("Pages inactive:")
+                    || line.starts_with("Pages speculative:")
+                {
+                    if let Some(val) = line.split(':').nth(1) {
+                        if let Ok(cnt) = val.trim().trim_end_matches('.').parse::<u64>() {
+                            free_pages = free_pages.saturating_add(cnt);
+                        }
+                    }
+                }
+            }
+            if free_pages > 0 {
+                avail_kb = free_pages.saturating_mul(page_size) / 1024;
+            }
+        }
+        let (mut l1, mut l5, mut l15) = (0.0, 0.0, 0.0);
+        if let Ok(out) = std::process::Command::new("sysctl").args(["-n", "vm.loadavg"]).output() {
+            let s = String::from_utf8_lossy(&out.stdout)
+                .replace(['{', '}'], " ");
+            let parts: Vec<&str> = s.split_whitespace().collect();
+            l1 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            l5 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            l15 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        }
+        return (total_kb, avail_kb.min(total_kb), l1, l5, l15);
     }
-    #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let (total_kb, free_kb, cpu_pct) = read_win_sys_stats();
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get() as f64)
+            .unwrap_or(4.0);
+        let load = ((cpu_pct / 100.0) * cores * 100.0).round() / 100.0;
+        (total_kb, free_kb, load, load, load)
+    }
+    #[cfg(all(not(target_os = "linux"), not(target_os = "macos"), not(windows)))]
     {
         (8 * 1024 * 1024, 4 * 1024 * 1024, 0.4, 0.3, 0.2)
     }
@@ -839,7 +955,7 @@ pub struct NetworkMetrics {
     pub arp: Vec<ArpEntry>,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+#[cfg_attr(all(not(target_os = "linux"), not(target_os = "macos"), not(windows)), allow(unused_mut))]
 pub fn collect_network_metrics() -> NetworkMetrics {
     let mut interfaces = Vec::new();
     let mut total_tx_bytes = 0u64;
@@ -879,6 +995,128 @@ pub fn collect_network_metrics() -> NetworkMetrics {
                         flags: cols[2].into(),
                         hw_addr: cols[3].into(),
                         device: cols[5].into(),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("netstat").args(["-ibn"]).output() {
+            let mut seen = HashSet::new();
+            for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 9 && parts[2].starts_with("<Link#") {
+                    let iface = parts[0].trim_end_matches('*').to_string();
+                    if !seen.insert(iface.clone()) {
+                        continue;
+                    }
+                    let offset = if parts[3].parse::<u64>().is_ok() { 3 } else { 4 };
+                    if parts.len() >= offset + 6 {
+                        let rx_packets = parts[offset].parse::<u64>().unwrap_or(0);
+                        let rx_bytes = parts[offset + 2].parse::<u64>().unwrap_or(0);
+                        let tx_packets = parts[offset + 3].parse::<u64>().unwrap_or(0);
+                        let tx_bytes = parts[offset + 5].parse::<u64>().unwrap_or(0);
+                        total_rx_bytes += rx_bytes;
+                        total_tx_bytes += tx_bytes;
+                        interfaces.push(NetDevInterface {
+                            iface,
+                            rx_bytes,
+                            rx_packets,
+                            tx_bytes,
+                            tx_packets,
+                        });
+                    }
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("arp").args(["-an"]).output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let (Some(l), Some(r)) = (line.find('('), line.find(')')) {
+                    if l < r {
+                        let ip = line[l + 1..r].to_string();
+                        let mut hw_addr = String::new();
+                        let mut device = String::new();
+                        let parts: Vec<&str> = line[r + 1..].split_whitespace().collect();
+                        for (i, &tok) in parts.iter().enumerate() {
+                            if tok == "at" && i + 1 < parts.len() {
+                                hw_addr = parts[i + 1].to_string();
+                            } else if tok == "on" && i + 1 < parts.len() {
+                                device = parts[i + 1].to_string();
+                            }
+                        }
+                        if !ip.is_empty() && !hw_addr.is_empty() && hw_addr != "(incomplete)" {
+                            arp.push(ArpEntry {
+                                ip,
+                                hw_addr,
+                                device,
+                                flags: "0x2".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("netstat")
+            .args(["-e"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let mut rx_b = 0u64;
+            let mut tx_b = 0u64;
+            let mut rx_p = 0u64;
+            let mut tx_p = 0u64;
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("Bytes") {
+                    rx_b = parts[1].parse().unwrap_or(0);
+                    tx_b = parts[2].parse().unwrap_or(0);
+                } else if parts.len() >= 4
+                    && parts[0].eq_ignore_ascii_case("Unicast")
+                    && parts[1].eq_ignore_ascii_case("packets")
+                {
+                    rx_p = parts[2].parse().unwrap_or(0);
+                    tx_p = parts[3].parse().unwrap_or(0);
+                }
+            }
+            if rx_b > 0 || tx_b > 0 {
+                total_rx_bytes = rx_b;
+                total_tx_bytes = tx_b;
+                interfaces.push(NetDevInterface {
+                    iface: "win-nic".into(),
+                    rx_bytes: rx_b,
+                    rx_packets: rx_p,
+                    tx_bytes: tx_b,
+                    tx_packets: tx_p,
+                });
+            }
+        }
+        if let Ok(out) = std::process::Command::new("arp")
+            .args(["-a"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let mut iface = String::new();
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("Interface:") {
+                    iface = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
+                    continue;
+                }
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                if parts.len() >= 3 && parts[0].contains('.') && parts[1].contains('-') {
+                    arp.push(ArpEntry {
+                        ip: parts[0].to_string(),
+                        hw_addr: parts[1].replace('-', ":"),
+                        device: if iface.is_empty() { "eth".into() } else { iface.clone() },
+                        flags: parts[2].to_string(),
                     });
                 }
             }
@@ -926,23 +1164,126 @@ pub fn collect_connections(blocked: &HashSet<String>) -> Vec<NetConnItem> {
     let mut list = Vec::new();
 
     #[cfg(windows)]
-    if let Ok(output) = std::process::Command::new("netstat").args(["-ano"]).output() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines().filter(|l| l.contains("TCP") || l.contains("UDP")) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 4 {
-                let proto = parts[0].to_lowercase();
-                let (local_ip, local_port) = parse_hp(parts[1]);
-                let (remote_ip, remote_port) = parse_hp(parts[2]);
-                let state = if parts.len() >= 5 {
-                    parts[3].to_string()
-                } else {
-                    "ESTABLISHED".into()
-                };
-                let pid: u32 = parts.last().and_then(|p| p.parse().ok()).unwrap_or(0);
-                if remote_port > 0 && remote_ip != "0.0.0.0" {
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut pid_names: HashMap<u32, String> = HashMap::new();
+        if let Ok(tl) = std::process::Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            for line in String::from_utf8_lossy(&tl.stdout).lines() {
+                let fields: Vec<&str> = line.split("\",\"").collect();
+                if fields.len() >= 2 {
+                    let name = fields[0].trim_matches('"').to_string();
+                    if let Ok(pid) = fields[1].trim_matches('"').replace(',', "").parse::<u32>() {
+                        if pid > 0 && !name.is_empty() {
+                            pid_names.insert(pid, name);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(output) = std::process::Command::new("netstat")
+            .args(["-ano"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines().filter(|l| l.contains("TCP") || l.contains("UDP")) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 4 {
+                    let proto = parts[0].to_lowercase();
+                    let (local_ip, local_port) = parse_hp(parts[1]);
+                    let (remote_ip, remote_port) = parse_hp(parts[2]);
+                    let state = if proto.starts_with("tcp") && parts.len() >= 5 {
+                        parts[3].to_string()
+                    } else {
+                        "ACTIVE".into()
+                    };
+                    let pid: u32 = parts.last().and_then(|p| p.parse().ok()).unwrap_or(0);
+                    let proc_name = pid_names
+                        .get(&pid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("pid-{}", pid));
+                    if remote_port > 0
+                        && remote_ip != "0.0.0.0"
+                        && remote_ip != "*"
+                        && remote_ip != "::"
+                    {
+                        let is_blocked = blocked.contains(&remote_ip);
+                        let is_c2 = matches!(remote_port, 4444 | 6666 | 1337 | 31337);
+                        let threat = if is_blocked {
+                            "c2_blocked"
+                        } else if is_c2 {
+                            "c2_detected"
+                        } else {
+                            "safe"
+                        };
+                        list.push(NetConnItem {
+                            id: format!("net-{}-{}-{}", proto, pid, remote_port),
+                            pid,
+                            process: proc_name.clone(),
+                            process_name: proc_name,
+                            protocol: proto.clone(),
+                            proto,
+                            local_ip: local_ip.clone(),
+                            local_addr: local_ip,
+                            local_port,
+                            remote_ip: remote_ip.clone(),
+                            remote_addr: remote_ip,
+                            remote_port,
+                            state,
+                            direction: if local_port < 1024 {
+                                "inbound".into()
+                            } else {
+                                "outbound".into()
+                            },
+                            bytes_tx: 0,
+                            bytes_rx: 0,
+                            is_blocked,
+                            threat: threat.into(),
+                            threat_flag: if is_c2 {
+                                Some("C2_NONSTANDARD_PORT".into())
+                            } else {
+                                None
+                            },
+                            threat_reason: if is_c2 {
+                                Some(format!("Suspicious remote port {}", remote_port))
+                            } else {
+                                None
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for line in content.lines().skip(1).take(100) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 10 {
+                    let (local_ip, local_port) = parse_proc_net_ip(parts[1]);
+                    let (remote_ip, remote_port) = parse_proc_net_ip(parts[2]);
+                    let inode = parts[9];
+                    let state = match parts[3] {
+                        "01" => "ESTABLISHED",
+                        "02" => "SYN_SENT",
+                        "03" => "SYN_RECV",
+                        "0A" => "LISTEN",
+                        "06" => "TIME_WAIT",
+                        _ => "ACTIVE",
+                    };
                     let is_blocked = blocked.contains(&remote_ip);
-                    let is_c2 = matches!(remote_port, 4444 | 6666 | 1337 | 31337);
+                    let is_c2 = matches!(remote_port, 4444 | 6666 | 1337 | 31337)
+                        && remote_ip != "0.0.0.0"
+                        && remote_ip != "::"
+                        && remote_ip != "127.0.0.1"
+                        && remote_ip != "::1";
                     let threat = if is_blocked {
                         "c2_blocked"
                     } else if is_c2 {
@@ -951,20 +1292,20 @@ pub fn collect_connections(blocked: &HashSet<String>) -> Vec<NetConnItem> {
                         "safe"
                     };
                     list.push(NetConnItem {
-                        id: format!("net-{}-{}-{}", proto, pid, remote_port),
-                        pid,
-                        process: format!("pid-{}", pid),
-                        process_name: format!("pid-{}", pid),
-                        protocol: proto.clone(),
-                        proto,
+                        id: format!("net-tcp-{}-{}-{}", inode, local_port, remote_port),
+                        pid: 0,
+                        process: "kernel".into(),
+                        process_name: "kernel".into(),
+                        protocol: "tcp".into(),
+                        proto: "tcp".into(),
                         local_ip: local_ip.clone(),
                         local_addr: local_ip,
                         local_port,
                         remote_ip: remote_ip.clone(),
                         remote_addr: remote_ip,
                         remote_port,
-                        state,
-                        direction: if local_port < 1024 {
+                        state: state.into(),
+                        direction: if state == "LISTEN" {
                             "inbound".into()
                         } else {
                             "outbound".into()
@@ -985,71 +1326,6 @@ pub fn collect_connections(blocked: &HashSet<String>) -> Vec<NetConnItem> {
                         },
                     });
                 }
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    if let Ok(content) = std::fs::read_to_string("/proc/net/tcp") {
-        for line in content.lines().skip(1).take(120) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 10 {
-                let (local_ip, local_port) = parse_proc_net_ip(parts[1]);
-                let (remote_ip, remote_port) = parse_proc_net_ip(parts[2]);
-                let inode = parts[9];
-                let state = match parts[3] {
-                    "01" => "ESTABLISHED",
-                    "02" => "SYN_SENT",
-                    "03" => "SYN_RECV",
-                    "0A" => "LISTEN",
-                    "06" => "TIME_WAIT",
-                    _ => "ACTIVE",
-                };
-                let is_blocked = blocked.contains(&remote_ip);
-                let is_c2 = matches!(remote_port, 4444 | 6666 | 1337 | 31337)
-                    && remote_ip != "0.0.0.0"
-                    && remote_ip != "127.0.0.1";
-                let threat = if is_blocked {
-                    "c2_blocked"
-                } else if is_c2 {
-                    "c2_detected"
-                } else {
-                    "safe"
-                };
-                list.push(NetConnItem {
-                    id: format!("net-tcp-{}-{}-{}", inode, local_port, remote_port),
-                    pid: 0,
-                    process: "kernel".into(),
-                    process_name: "kernel".into(),
-                    protocol: "tcp".into(),
-                    proto: "tcp".into(),
-                    local_ip: local_ip.clone(),
-                    local_addr: local_ip,
-                    local_port,
-                    remote_ip: remote_ip.clone(),
-                    remote_addr: remote_ip,
-                    remote_port,
-                    state: state.into(),
-                    direction: if state == "LISTEN" {
-                        "inbound".into()
-                    } else {
-                        "outbound".into()
-                    },
-                    bytes_tx: 0,
-                    bytes_rx: 0,
-                    is_blocked,
-                    threat: threat.into(),
-                    threat_flag: if is_c2 {
-                        Some("C2_NONSTANDARD_PORT".into())
-                    } else {
-                        None
-                    },
-                    threat_reason: if is_c2 {
-                        Some(format!("Suspicious remote port {}", remote_port))
-                    } else {
-                        None
-                    },
-                });
             }
         }
     }
@@ -1106,21 +1382,25 @@ pub fn collect_connections(blocked: &HashSet<String>) -> Vec<NetConnItem> {
 
 #[cfg(target_os = "macos")]
 fn parse_hp_generic(s: &str) -> (String, u16) {
-    let s = s.trim_start_matches('[').trim_end_matches(']');
     if let Some(idx) = s.rfind(':') {
-        (s[..idx].to_string(), s[idx + 1..].parse().unwrap_or(0))
+        let raw_ip = s[..idx].trim_start_matches('[').trim_end_matches(']');
+        let ip = raw_ip.split('%').next().unwrap_or(raw_ip).to_string();
+        let port = s[idx + 1..].parse().unwrap_or(0);
+        (ip, port)
     } else {
-        (s.to_string(), 0)
+        (s.trim_matches(['[', ']']).to_string(), 0)
     }
 }
 
 #[cfg(windows)]
 fn parse_hp(s: &str) -> (String, u16) {
-    let s = s.trim_start_matches('[').trim_end_matches(']');
     if let Some(idx) = s.rfind(':') {
-        (s[..idx].to_string(), s[idx + 1..].parse().unwrap_or(0))
+        let raw_ip = s[..idx].trim_start_matches('[').trim_end_matches(']');
+        let ip = raw_ip.split('%').next().unwrap_or(raw_ip).to_string();
+        let port = s[idx + 1..].parse().unwrap_or(0);
+        (ip, port)
     } else {
-        (s.to_string(), 0)
+        (s.trim_matches(['[', ']']).to_string(), 0)
     }
 }
 
@@ -1130,8 +1410,29 @@ fn parse_proc_net_ip(hex_str: &str) -> (String, u16) {
         let ip_hex = &hex_str[..idx];
         let port_hex = &hex_str[idx + 1..];
         let port = u16::from_str_radix(port_hex, 16).unwrap_or(0);
-        if let Ok(num) = u32::from_str_radix(ip_hex, 16) {
-            return (std::net::Ipv4Addr::from(num.swap_bytes()).to_string(), port);
+        if ip_hex.len() == 8 {
+            if let Ok(num) = u32::from_str_radix(ip_hex, 16) {
+                return (std::net::Ipv4Addr::from(num.swap_bytes()).to_string(), port);
+            }
+        } else if ip_hex.len() == 32 {
+            let mut octets = [0u8; 16];
+            let mut ok = true;
+            for w in 0..4 {
+                if let Ok(word) = u32::from_str_radix(&ip_hex[w * 8..(w + 1) * 8], 16) {
+                    let le = word.to_le_bytes();
+                    octets[w * 4..(w + 1) * 4].copy_from_slice(&le);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let addr = std::net::Ipv6Addr::from(octets);
+                if let Some(v4) = addr.to_ipv4_mapped() {
+                    return (v4.to_string(), port);
+                }
+                return (addr.to_string(), port);
+            }
         }
     }
     ("0.0.0.0".into(), 0)
@@ -1164,9 +1465,11 @@ pub struct DnsQueryItem {
 
 #[tauri::command]
 pub fn list_dns_queries() -> Res<Vec<DnsQueryItem>> {
-    #[cfg(target_os = "linux")]
     let now = chrono::Utc::now().timestamp_millis();
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(target_os = "macos"), not(windows)),
+        allow(unused_mut)
+    )]
     let mut out = Vec::new();
     #[cfg(target_os = "linux")]
     if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
@@ -1188,6 +1491,95 @@ pub fn list_dns_queries() -> Res<Vec<DnsQueryItem>> {
                     threat_score: 0.0,
                     ts: now,
                 });
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(resp) = std::process::Command::new("scutil").args(["--dns"]).output() {
+        let mut seen = HashSet::new();
+        for line in String::from_utf8_lossy(&resp.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("nameserver[") {
+                if let Some(ip) = trimmed.split(':').nth(1).map(|s| s.trim()) {
+                    if !ip.is_empty() && seen.insert(ip.to_string()) {
+                        out.push(DnsQueryItem {
+                            id: format!("dns-ns-{}", ip),
+                            domain: format!("resolver:{}", ip),
+                            query: format!("macOS DNS Resolver ({})", ip),
+                            query_type: "NS".into(),
+                            qtype: "NS".into(),
+                            client_pid: 1,
+                            process: "mDNSResponder".into(),
+                            process_name: "mDNSResponder".into(),
+                            status: "ACTIVE".into(),
+                            verdict: "safe".into(),
+                            resolved_ip: Some(ip.to_string()),
+                            threat_score: 0.0,
+                            ts: now,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(resp) = std::process::Command::new("ipconfig")
+            .args(["/all"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let mut seen = HashSet::new();
+            let mut in_dns = false;
+            for line in String::from_utf8_lossy(&resp.stdout).lines() {
+                let lower = line.to_lowercase();
+                if lower.contains("dns servers") {
+                    in_dns = true;
+                    if let Some(ip) = line.split(':').nth(1).map(|s| s.trim()) {
+                        if ip.parse::<std::net::IpAddr>().is_ok() && seen.insert(ip.to_string()) {
+                            out.push(DnsQueryItem {
+                                id: format!("dns-ns-{}", ip),
+                                domain: format!("resolver:{}", ip),
+                                query: format!("Windows DNS Resolver ({})", ip),
+                                query_type: "NS".into(),
+                                qtype: "NS".into(),
+                                client_pid: 4,
+                                process: "dnscache".into(),
+                                process_name: "dnscache".into(),
+                                status: "ACTIVE".into(),
+                                verdict: "safe".into(),
+                                resolved_ip: Some(ip.to_string()),
+                                threat_score: 0.0,
+                                ts: now,
+                            });
+                        }
+                    }
+                } else if in_dns {
+                    let trimmed = line.trim();
+                    if line.contains(':') && !trimmed.contains(':') {
+                        in_dns = false;
+                    } else if trimmed.parse::<std::net::IpAddr>().is_ok() && seen.insert(trimmed.to_string()) {
+                        out.push(DnsQueryItem {
+                            id: format!("dns-ns-{}", trimmed),
+                            domain: format!("resolver:{}", trimmed),
+                            query: format!("Windows DNS Resolver ({})", trimmed),
+                            query_type: "NS".into(),
+                            qtype: "NS".into(),
+                            client_pid: 4,
+                            process: "dnscache".into(),
+                            process_name: "dnscache".into(),
+                            status: "ACTIVE".into(),
+                            verdict: "safe".into(),
+                            resolved_ip: Some(trimmed.to_string()),
+                            threat_score: 0.0,
+                            ts: now,
+                        });
+                    } else if trimmed.is_empty() {
+                        in_dns = false;
+                    }
+                }
             }
         }
     }
@@ -1344,8 +1736,88 @@ pub fn build_packet_inspection_snapshot(
     })
 }
 
+static GO_RPC_STREAM: OnceLock<tokio::sync::Mutex<Option<tokio::net::TcpStream>>> = OnceLock::new();
+
+pub async fn query_go_packet_inspector() -> Option<serde_json::Value> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let cell = GO_RPC_STREAM.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cell.lock().await;
+
+    if guard.is_none() {
+        let conn = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            tokio::net::TcpStream::connect("127.0.0.1:50053"),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())?;
+        *guard = Some(conn);
+    }
+
+    let req_bytes = br#"{"action":"get_inspection_snapshot","req_id":"ui"}"#;
+    let len_bytes = (req_bytes.len() as u32).to_be_bytes();
+
+    if let Some(stream) = guard.as_mut() {
+        if stream.write_all(&len_bytes).await.is_err()
+            || stream.write_all(req_bytes).await.is_err()
+            || stream.flush().await.is_err()
+        {
+            *guard = None;
+            return None;
+        }
+
+        let res = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            for _ in 0..64 {
+                let mut lbuf = [0u8; 4];
+                if stream.read_exact(&mut lbuf).await.is_err() {
+                    return None;
+                }
+                let len = u32::from_be_bytes(lbuf) as usize;
+                if len == 0 || len > 4_000_000 {
+                    return None;
+                }
+                let mut payload = vec![0u8; len];
+                if stream.read_exact(&mut payload).await.is_err() {
+                    return None;
+                }
+                if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v.get("kind").and_then(|k| k.as_str()) == Some("rpc_response") {
+                        if let Some(mut snap) = v.get_mut("snapshot").map(serde_json::Value::take) {
+                            if let Some(obj) = snap.as_object_mut() {
+                                if obj.get("flow_findings").map(|x| x.is_null()).unwrap_or(true) {
+                                    obj.insert("flow_findings".into(), serde_json::json!([]));
+                                }
+                                if obj.get("arp_table").map(|x| x.is_null()).unwrap_or(true) {
+                                    obj.insert("arp_table".into(), serde_json::json!([]));
+                                }
+                            }
+                            return Some(snap);
+                        }
+                        return None;
+                    }
+                }
+            }
+            None
+        })
+        .await;
+
+        match res {
+            Ok(Some(snap)) => return Some(snap),
+            _ => {
+                *guard = None;
+                return None;
+            }
+        }
+    }
+    None
+}
+
 #[tauri::command]
 pub async fn get_packet_inspection(state: State<'_, Arc<AppState>>) -> Res<serde_json::Value> {
+    if let Some(snap) = query_go_packet_inspector().await {
+        return Ok(snap);
+    }
+
     let cfg = state.packet_config.lock().map_err(je)?.clone();
     let blocked = state.blocked_ips.lock().map_err(je)?.clone();
     let packets = {
@@ -1353,13 +1825,7 @@ pub async fn get_packet_inspection(state: State<'_, Arc<AppState>>) -> Res<serde
         *p += 1;
         *p
     };
-    let go_connected = tokio::time::timeout(
-        std::time::Duration::from_millis(120),
-        tokio::net::TcpStream::connect("127.0.0.1:50053"),
-    )
-    .await
-    .map(|r| r.is_ok())
-    .unwrap_or(false);
+    let go_connected = crate::is_go_bridge_connected();
 
     tokio::task::spawn_blocking(move || {
         let conns = collect_connections(&blocked);
@@ -1371,12 +1837,18 @@ pub async fn get_packet_inspection(state: State<'_, Arc<AppState>>) -> Res<serde
 }
 
 #[tauri::command]
-pub fn set_packet_inspector_config(
+pub async fn set_packet_inspector_config(
     config: PacketInspectorConfig,
     state: State<'_, Arc<AppState>>,
 ) -> Res<PacketInspectorConfig> {
     *state.packet_config.lock().map_err(je)? = config.clone();
     state.save_persisted("packet_inspector_config.json", &config);
+    send_go_network_cmd(serde_json::json!({
+        "action": "set_inspector_config",
+        "req_id": "cfg",
+        "config": config,
+    }))
+    .await;
     Ok(config)
 }
 
@@ -1408,6 +1880,9 @@ pub async fn simulate_network_attack(attack_type: String) -> Res<serde_json::Val
 
 #[tauri::command]
 pub async fn block_ip_address(ip: String, state: State<'_, Arc<AppState>>) -> Res<bool> {
+    if ip.parse::<std::net::IpAddr>().is_err() {
+        return Err("invalid IP address".into());
+    }
     if let Ok(mut b) = state.blocked_ips.lock() {
         b.insert(ip.clone());
     }
@@ -1426,6 +1901,7 @@ pub async fn block_ip_address(ip: String, state: State<'_, Arc<AppState>>) -> Re
                 "action=block",
                 &format!("remoteip={}", ip),
             ])
+            .creation_flags(0x0800_0000)
             .output()
             .await;
         let _ = tokio::process::Command::new("netsh")
@@ -1439,6 +1915,7 @@ pub async fn block_ip_address(ip: String, state: State<'_, Arc<AppState>>) -> Re
                 "action=block",
                 &format!("remoteip={}", ip),
             ])
+            .creation_flags(0x0800_0000)
             .output()
             .await;
     }
@@ -1459,6 +1936,9 @@ pub async fn block_ip_address(ip: String, state: State<'_, Arc<AppState>>) -> Re
 
 #[tauri::command]
 pub async fn unblock_ip_address(ip: String, state: State<'_, Arc<AppState>>) -> Res<bool> {
+    if ip.parse::<std::net::IpAddr>().is_err() {
+        return Err("invalid IP address".into());
+    }
     if let Ok(mut b) = state.blocked_ips.lock() {
         b.remove(&ip);
     }
@@ -1468,10 +1948,12 @@ pub async fn unblock_ip_address(ip: String, state: State<'_, Arc<AppState>>) -> 
         let out_rule = format!("Aegis-Block-{}-out", ip);
         let _ = tokio::process::Command::new("netsh")
             .args(["advfirewall", "firewall", "delete", "rule", &format!("name={}", in_rule)])
+            .creation_flags(0x0800_0000)
             .output()
             .await;
         let _ = tokio::process::Command::new("netsh")
             .args(["advfirewall", "firewall", "delete", "rule", &format!("name={}", out_rule)])
+            .creation_flags(0x0800_0000)
             .output()
             .await;
     }
@@ -2520,15 +3002,31 @@ pub fn update_system_settings(
     Ok(snapshot)
 }
 
+fn resolve_hostname() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
+        let t = h.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
+        let t = h.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").output() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    "localhost".into()
+}
+
 #[tauri::command]
 pub async fn get_runtime_info(state: State<'_, Arc<AppState>>) -> Res<serde_json::Value> {
-    let go_connected = tokio::time::timeout(
-        std::time::Duration::from_millis(120),
-        tokio::net::TcpStream::connect("127.0.0.1:50053"),
-    )
-    .await
-    .map(|r| r.is_ok())
-    .unwrap_or(false);
+    let go_connected = crate::is_go_bridge_connected();
 
     Ok(serde_json::json!({
         "app_version": env!("CARGO_PKG_VERSION"),
@@ -2536,11 +3034,12 @@ pub async fn get_runtime_info(state: State<'_, Arc<AppState>>) -> Res<serde_json
         "transport": "Tauri Native Rust IPC",
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "hostname": std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "localhost".into()),
+        "hostname": resolve_hostname(),
         "data_dir": state.data_dir.to_string_lossy(),
         "quarantine_dir": quarantine_dir(&state).to_string_lossy(),
         "audit_hash_algo": "BLAKE3",
         "go_bridge_connected": go_connected,
+        "proc_engine_connected": crate::is_proc_engine_connected(),
     }))
 }
 

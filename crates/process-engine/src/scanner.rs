@@ -43,8 +43,10 @@ async fn run_scanner(tx: mpsc::Sender<ProcEvent>, rules: RuleEngine, path_rules:
 
         for (pid, info) in current.iter_mut() {
             if let Some(prev) = known.get(pid) {
-                let proc_delta = info.cpu_ticks.saturating_sub(prev.cpu_ticks);
-                info.cpu_pct = ((proc_delta as f64 / cpu_delta as f64) * 100.0) as f32;
+                if info.cpu_ticks > 0 || prev.cpu_ticks > 0 {
+                    let proc_delta = info.cpu_ticks.saturating_sub(prev.cpu_ticks);
+                    info.cpu_pct = ((proc_delta as f64 / cpu_delta as f64) * 100.0) as f32;
+                }
                 if prev.state != info.state && (info.state == 'Z' || info.state == 'T') {
                     let ev = ProcEvent::from_proc(info, ProcEventKind::StateChanged, None);
                     let _ = tx.send(ev).await;
@@ -134,8 +136,11 @@ fn snapshot_windows() -> Result<HashMap<u32, ProcInfo>> {
 
 #[cfg(windows)]
 fn snapshot_windows_wmic() -> Result<HashMap<u32, ProcInfo>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = std::process::Command::new("wmic")
-        .args(["process", "get", "ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine", "/FORMAT:LIST"])
+        .args(["process", "get", "ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,WorkingSetSize", "/FORMAT:LIST"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()?;
     if !output.status.success() {
         anyhow::bail!("wmic failed");
@@ -147,7 +152,8 @@ fn snapshot_windows_wmic() -> Result<HashMap<u32, ProcInfo>> {
     let mut exe = String::new();
     let mut pid = 0u32;
     let mut ppid = 0u32;
-    let flush = |map: &mut HashMap<u32, ProcInfo>, name: &str, cmdline: &str, exe: &str, pid: u32, ppid: u32| {
+    let mut wss_bytes = 0u64;
+    let flush = |map: &mut HashMap<u32, ProcInfo>, name: &str, cmdline: &str, exe: &str, pid: u32, ppid: u32, wss_bytes: u64| {
         if pid == 0 || name.is_empty() { return; }
         let cmd_vec = if cmdline.is_empty() { vec![name.to_string()] }
             else { cmdline.split_whitespace().map(|s| s.to_string()).collect() };
@@ -159,7 +165,7 @@ fn snapshot_windows_wmic() -> Result<HashMap<u32, ProcInfo>> {
             state_label: "Running".to_string(),
             cpu_pct: 0.0,
             cpu_ticks: 0,
-            mem_rss_kb: 0,
+            mem_rss_kb: wss_bytes / 1024,
             threads: 1,
             cmdline: cmd_vec,
             exe: if exe.is_empty() { Some(name.to_string()) } else { Some(exe.to_string()) },
@@ -172,8 +178,8 @@ fn snapshot_windows_wmic() -> Result<HashMap<u32, ProcInfo>> {
     for line in stdout.lines() {
         let line = line.trim();
         if line.is_empty() {
-            flush(&mut map, &name, &cmdline, &exe, pid, ppid);
-            name.clear(); cmdline.clear(); exe.clear(); pid = 0; ppid = 0;
+            flush(&mut map, &name, &cmdline, &exe, pid, ppid, wss_bytes);
+            name.clear(); cmdline.clear(); exe.clear(); pid = 0; ppid = 0; wss_bytes = 0;
             continue;
         }
         if let Some(v) = line.strip_prefix("CommandLine=") { cmdline = v.trim().to_string(); }
@@ -181,16 +187,20 @@ fn snapshot_windows_wmic() -> Result<HashMap<u32, ProcInfo>> {
         else if let Some(v) = line.strip_prefix("Name=") { name = v.trim().to_string(); }
         else if let Some(v) = line.strip_prefix("ParentProcessId=") { ppid = v.trim().parse().unwrap_or(0); }
         else if let Some(v) = line.strip_prefix("ProcessId=") { pid = v.trim().parse().unwrap_or(0); }
+        else if let Some(v) = line.strip_prefix("WorkingSetSize=") { wss_bytes = v.trim().parse().unwrap_or(0); }
     }
-    flush(&mut map, &name, &cmdline, &exe, pid, ppid);
+    flush(&mut map, &name, &cmdline, &exe, pid, ppid, wss_bytes);
     Ok(map)
 }
 
 #[cfg(windows)]
 fn snapshot_windows_tasklist() -> Result<HashMap<u32, ProcInfo>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut map = HashMap::new();
     if let Ok(output) = std::process::Command::new("tasklist")
         .args(["/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -199,6 +209,16 @@ fn snapshot_windows_tasklist() -> Result<HashMap<u32, ProcInfo>> {
             if fields.len() >= 2 {
                 let name = fields[0].trim_matches('"').to_string();
                 let pid_str = fields[1].trim_matches('"').replace(',', "");
+                let mem_rss_kb = fields
+                    .get(4)
+                    .map(|raw| {
+                        raw.chars()
+                            .filter(|c| c.is_ascii_digit())
+                            .collect::<String>()
+                            .parse::<u64>()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
                 if let Ok(pid) = pid_str.parse::<u32>() {
                     if pid == 0 { continue; }
                     map.insert(pid, ProcInfo {
@@ -209,7 +229,7 @@ fn snapshot_windows_tasklist() -> Result<HashMap<u32, ProcInfo>> {
                         state_label: "Running".to_string(),
                         cpu_pct: 0.0,
                         cpu_ticks: 0,
-                        mem_rss_kb: 0,
+                        mem_rss_kb,
                         threads: 1,
                         cmdline: vec![name.clone()],
                         exe: Some(name),

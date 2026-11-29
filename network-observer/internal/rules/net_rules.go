@@ -1,6 +1,6 @@
 package rules
 
-import ("fmt"; "net"; "sync"; "time")
+import ("fmt"; "net"; "strings"; "sync"; "time")
 
 type NetAlert struct { Rule string; Confidence string; Severity string; Reason string; Category string }
 
@@ -47,10 +47,11 @@ func (e *NetRuleEngine) Evaluate(c *ConnInfo) *NetAlert {
 	if c.RemoteIP == nil || c.RemoteIP.IsLoopback() || c.RemoteIP.IsUnspecified() {
 		return nil
 	}
+	procLower := strings.ToLower(c.Process)
 	if label, bad := knownC2Ports[c.RemotePort]; bad {
 		return &NetAlert{Rule: "NET-001", Confidence: "high", Severity: "high", Reason: fmt.Sprintf("Process '%s' (pid %d) connected to %s:%d (%s).", c.Process, c.PID, c.RemoteIP.String(), c.RemotePort, label), Category: "NET"}
 	}
-	if shellProcs[c.Process] && c.RemotePort > 1024 {
+	if shellProcs[procLower] && c.RemotePort > 1024 {
 		return &NetAlert{Rule: "NET-002", Confidence: "high", Severity: "critical", Reason: fmt.Sprintf("Interactive shell '%s' (pid %d) initiated outbound socket to %s:%d.", c.Process, c.PID, c.RemoteIP.String(), c.RemotePort), Category: "NET"}
 	}
 	// Only check rate floods on non-standard web ports so normal HTTP/HTTPS bursts never trigger port-scan alerts
@@ -60,10 +61,10 @@ func (e *NetRuleEngine) Evaluate(c *ConnInfo) *NetAlert {
 		}
 	}
 	// Browser hitting cloud instance metadata service (SSRF risk)
-	if browserProcs[c.Process] && c.RemoteIP.String() == "169.254.169.254" {
+	if browserProcs[procLower] && c.RemoteIP.String() == "169.254.169.254" {
 		return &NetAlert{Rule: "NET-005", Confidence: "high", Severity: "high", Reason: fmt.Sprintf("Browser '%s' (pid %d) accessed cloud metadata endpoint 169.254.169.254.", c.Process, c.PID), Category: "NET"}
 	}
-	if c.RemotePort == 53 && shellProcs[c.Process] {
+	if c.RemotePort == 53 && shellProcs[procLower] {
 		return &NetAlert{Rule: "NET-006", Confidence: "medium", Severity: "medium", Reason: fmt.Sprintf("Shell '%s' (pid %d) communicating directly over DNS UDP/53.", c.Process, c.PID), Category: "NET"}
 	}
 	return nil

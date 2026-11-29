@@ -6,6 +6,8 @@ mod state;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 use tracing::{info, warn};
@@ -17,6 +19,100 @@ use state::{
     AppState, AutoPruneConfig, MalwareScanResult, NetDefenseConfig, PacketInspectorConfig,
     SystemSettings,
 };
+
+static PROC_ENGINE_CONNECTED: AtomicBool = AtomicBool::new(false);
+static GO_BRIDGE_CONNECTED: AtomicBool = AtomicBool::new(false);
+static SPAWNED_DAEMONS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+pub fn set_proc_engine_connected(v: bool) {
+    PROC_ENGINE_CONNECTED.store(v, Ordering::Relaxed);
+}
+
+pub fn is_proc_engine_connected() -> bool {
+    PROC_ENGINE_CONNECTED.load(Ordering::Relaxed)
+}
+
+pub fn set_go_bridge_connected(v: bool) {
+    GO_BRIDGE_CONNECTED.store(v, Ordering::Relaxed);
+}
+
+pub fn is_go_bridge_connected() -> bool {
+    GO_BRIDGE_CONNECTED.load(Ordering::Relaxed)
+}
+
+fn find_companion_binary(base_name: &str) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        format!("{}.exe", base_name)
+    } else {
+        base_name.to_string()
+    };
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                search_dirs.push(parent.to_path_buf());
+                if let Some(grand) = parent.parent() {
+                    search_dirs.push(grand.to_path_buf());
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        search_dirs.push(PathBuf::from("/usr/local/bin"));
+        search_dirs.push(PathBuf::from("/usr/bin"));
+        search_dirs.push(PathBuf::from("/opt/aegis-guard"));
+    }
+    for dir in search_dirs {
+        let cand = dir.join(&bin_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(&bin_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn spawn_daemon_quiet(bin_path: &PathBuf, extra_env: Option<(&str, &str)>) {
+    let mut cmd = Command::new(bin_path);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some((k, v)) = extra_env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            info!(bin = %bin_path.display(), pid = child.id(), "Spawned companion daemon");
+            if let Ok(mut list) = SPAWNED_DAEMONS.lock() {
+                list.push(child);
+            }
+        }
+        Err(e) => warn!(bin = %bin_path.display(), "Failed to spawn companion daemon: {e}"),
+    }
+}
+
+fn cleanup_spawned_daemons() {
+    if let Ok(mut list) = SPAWNED_DAEMONS.lock() {
+        for mut child in list.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 fn resolve_writable_data_dir(app: &tauri::App) -> PathBuf {
     let mut candidates = Vec::new();
@@ -159,6 +255,7 @@ pub fn run() {
                 .unwrap_or_else(|_| ipc::DEFAULT_SOCKET_PATH.to_string());
             let socket = ensure_socket_dir_permissions(&raw_socket);
 
+            let socket_for_spawn = socket.clone();
             let app1 = app.handle().clone();
             let st1 = state.clone();
             tauri::async_runtime::spawn(ipc_bridge::run(socket, st1, app1));
@@ -173,6 +270,31 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 phase5_bridge::start(st5, app5, dir5).await;
             });
+
+            // Auto-start companion native binaries when launched standalone (.deb/.rpm/.dmg/.exe)
+            if std::env::var("AEGIS_MANAGED_DAEMONS").as_deref() != Ok("1") {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    let go_listening = is_go_bridge_connected()
+                        || tokio::time::timeout(
+                            std::time::Duration::from_millis(100),
+                            tokio::net::TcpStream::connect("127.0.0.1:50053"),
+                        )
+                        .await
+                        .map(|r| r.is_ok())
+                        .unwrap_or(false);
+                    if !go_listening {
+                        if let Some(go_bin) = find_companion_binary("aegis-network-observer") {
+                            spawn_daemon_quiet(&go_bin, None);
+                        }
+                    }
+                    if !is_proc_engine_connected() {
+                        if let Some(proc_bin) = find_companion_binary("aegis-process-engine") {
+                            spawn_daemon_quiet(&proc_bin, Some(("AEGIS_SOCKET", &socket_for_spawn)));
+                        }
+                    }
+                });
+            }
 
             // Built-in standalone live telemetry emitter so the desktop UI always
             // displays real OS processes, CPU/RAM metrics & network counters even without systemd daemons.
@@ -222,13 +344,6 @@ pub fn run() {
                                 *p
                             })
                             .unwrap_or(1);
-                        let go_up = tokio::time::timeout(
-                            std::time::Duration::from_millis(80),
-                            tokio::net::TcpStream::connect("127.0.0.1:50053"),
-                        )
-                        .await
-                        .map(|r| r.is_ok())
-                        .unwrap_or(false);
 
                         if let Ok((conns, net_dev)) = tokio::task::spawn_blocking(move || {
                             let c = commands::collect_connections(&blocked);
@@ -237,9 +352,13 @@ pub fn run() {
                         })
                         .await
                         {
-                            let pkt = commands::build_packet_inspection_snapshot(
-                                &pkt_cfg, &conns, &net_dev, pkts, go_up,
-                            );
+                            let go_up = is_go_bridge_connected();
+                            let pkt = match commands::query_go_packet_inspector().await {
+                                Some(snap) => snap,
+                                None => commands::build_packet_inspection_snapshot(
+                                    &pkt_cfg, &conns, &net_dev, pkts, go_up,
+                                ),
+                            };
                             let _ = app_live.emit(
                                 "net-update",
                                 &serde_json::json!({ "connections": conns, "netDev": net_dev }),
@@ -338,6 +457,11 @@ pub fn run() {
             commands::list_temp_artifacts,
             commands::trigger_canary_test,
         ])
-        .run(tauri::generate_context!())
-        .expect("error running Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error building Tauri application")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                cleanup_spawned_daemons();
+            }
+        });
 }

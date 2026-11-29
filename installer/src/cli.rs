@@ -26,7 +26,7 @@ pub fn run_cli(auto_yes: bool, force_console: bool) -> anyhow::Result<()> {
         }
     }
 
-    let mode = if force_console || !env_info.has_cargo {
+    let mode = if force_console || (!env_info.has_cargo && !env_info.has_prebuilt) {
         InstallMode::Console
     } else {
         InstallMode::Desktop

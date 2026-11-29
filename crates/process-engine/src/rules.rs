@@ -252,7 +252,7 @@ impl RuleEngine {
         if exe.starts_with("/tmp/.mount_") {
             return None;
         }
-        let basename = exe.rsplit('/').next().unwrap_or("");
+        let basename = exe.rsplit(['/', '\\']).next().unwrap_or("");
         if basename.starts_with('.') && SUSPICIOUS_PATH_MARKERS.iter().any(|m| exe.contains(m)) {
             return Some(AnomalyDetail {
                 rule: "PAR-013".into(), confidence: Confidence::High,

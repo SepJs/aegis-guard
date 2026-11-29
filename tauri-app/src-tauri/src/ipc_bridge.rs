@@ -51,11 +51,16 @@ pub async fn run(socket_path: String, state: Arc<AppState>, app: AppHandle) {
         match reader.accept().await {
             Ok(mut stream) => {
                 info!("IPC bridge: process-engine connected");
+                crate::set_proc_engine_connected(true);
                 loop {
                     match stream.next_event::<ProcEvent>().await {
                         Some(Ok(event)) => handle_event(event, &state, &app),
                         Some(Err(e))    => warn!("IPC decode error: {e}"),
-                        None            => { info!("IPC bridge: process-engine disconnected"); break; }
+                        None            => {
+                            info!("IPC bridge: process-engine disconnected");
+                            crate::set_proc_engine_connected(false);
+                            break;
+                        }
                     }
                 }
             }

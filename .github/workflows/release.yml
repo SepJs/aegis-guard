@@ -103,7 +103,7 @@ jobs:
       - name: Build Rust Process Engine (static musl amd64/arm64) & GTK3 GUI Installer
         run: |
           # Build static x86_64 musl daemon (runs on Alpine, Void, older glibc, and all mainstream distros)
-          if cargo build --release -p process-engine --target x86_64-unknown-linux-musl; then
+          if CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release -p process-engine --target x86_64-unknown-linux-musl; then
             install -m 755 target/x86_64-unknown-linux-musl/release/aegis-process-engine release-assets/aegis-process-engine-linux-amd64
           else
             cargo build --release -p process-engine
@@ -115,7 +115,7 @@ jobs:
           install -m 755 target/release/aegis-installer release-assets/aegis-installer-gtk-linux-amd64
 
           # Build static aarch64 musl daemon (fallback to aarch64-gnu if needed)
-          if cargo build --release -p process-engine --target aarch64-unknown-linux-musl; then
+          if CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release -p process-engine --target aarch64-unknown-linux-musl; then
             install -m 755 target/aarch64-unknown-linux-musl/release/aegis-process-engine release-assets/aegis-process-engine-linux-arm64
           else
             CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
@@ -321,7 +321,12 @@ jobs:
             fi
           done
           if [ -n "$APP_BUNDLE" ]; then
-            tar -czf "release-assets/Aegis-Guard_${VER}_macos-universal.app.tar.gz" -C "$(dirname "$APP_BUNDLE")" "Aegis-Guard.app"
+            rm -rf macos-app-stage
+            mkdir -p macos-app-stage
+            cp -R "$APP_BUNDLE" macos-app-stage/Aegis-Guard.app
+            install -m 755 release-assets/aegis-process-engine-darwin-universal macos-app-stage/Aegis-Guard.app/Contents/MacOS/aegis-process-engine
+            install -m 755 release-assets/aegis-network-observer-darwin-universal macos-app-stage/Aegis-Guard.app/Contents/MacOS/aegis-network-observer
+            tar -czf "release-assets/Aegis-Guard_${VER}_macos-universal.app.tar.gz" -C macos-app-stage "Aegis-Guard.app"
           fi
 
           mkdir -p bundle-darwin/target/release
@@ -456,7 +461,8 @@ jobs:
           cargo --version
           cargo build --release -p aegis-installer --target x86_64-pc-windows-gnu
           rm -rf pkg-win-gtk
-          mkdir -p pkg-win-gtk/share/glib-2.0/schemas pkg-win-gtk/lib
+          mkdir -p pkg-win-gtk/share/glib-2.0/schemas pkg-win-gtk/lib pkg-win-gtk/etc/gtk-3.0
+          printf '[Settings]\ngtk-theme-name=Adwaita\ngtk-application-prefer-dark-theme=1\n' > pkg-win-gtk/etc/gtk-3.0/settings.ini
           cp target/x86_64-pc-windows-gnu/release/aegis-installer.exe pkg-win-gtk/
           cp tauri-app/src-tauri/icons/icon.ico pkg-win-gtk/
           cp -r /mingw64/share/glib-2.0/schemas/* pkg-win-gtk/share/glib-2.0/schemas/
@@ -502,11 +508,11 @@ jobs:
           $launcherCmd = @(
             '@echo off'
             'cd /d "%~dp0"'
-            'if exist "aegis-process-engine.exe" start "" /B "aegis-process-engine.exe" >nul 2>&1'
-            'if exist "aegis-network-observer.exe" start "" /B "aegis-network-observer.exe" >nul 2>&1'
             'if exist "Aegis-Guard.exe" ('
             '  start "" "Aegis-Guard.exe"'
             ') else ('
+            '  if exist "aegis-process-engine.exe" start "" /B "aegis-process-engine.exe" >nul 2>&1'
+            '  if exist "aegis-network-observer.exe" start "" /B "aegis-network-observer.exe" >nul 2>&1'
             '  echo Aegis-Guard native GUI binary not present for this arch; starting console...'
             '  set NODE_ENV=production'
             '  npm start'

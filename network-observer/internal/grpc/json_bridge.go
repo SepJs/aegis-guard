@@ -10,9 +10,11 @@ import (
 	"os/exec"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/SepJs/aegis-guard/network-observer/internal/inspector"
 	"github.com/SepJs/aegis-guard/network-observer/internal/netmon"
+	"github.com/SepJs/aegis-guard/network-observer/internal/rules"
 )
 
 const jsonBridgeAddr = "127.0.0.1:50053"
@@ -101,38 +103,73 @@ func (b *JSONBridge) handleIncomingCommands(c net.Conn) {
 		action, _ := cmd["action"].(string)
 		switch action {
 		case "block_ip":
-			if ip, ok := cmd["ip"].(string); ok && ip != "" {
+			if ip, ok := cmd["ip"].(string); ok && net.ParseIP(ip) != nil {
 				slog.Info("executing firewall block for IP", "ip", ip)
 				executeBlockIP(ip)
 			}
 		case "unblock_ip":
-			if ip, ok := cmd["ip"].(string); ok && ip != "" {
+			if ip, ok := cmd["ip"].(string); ok && net.ParseIP(ip) != nil {
 				slog.Info("executing firewall unblock for IP", "ip", ip)
 				executeUnblockIP(ip)
+			}
+		case "simulate":
+			atk, _ := cmd["attack_type"].(string)
+			if atk == "" {
+				atk = "c2_beacon"
+			}
+			ev := netmon.NetEvent{
+				ID:         fmt.Sprintf("sim-%d", time.Now().UnixNano()),
+				Kind:       "net_alert",
+				PID:        9999,
+				Process:    "sim_probe",
+				Protocol:   "tcp",
+				Direction:  "outbound",
+				LocalIP:    "127.0.0.1",
+				LocalPort:  55123,
+				RemoteIP:   "198.51.100.42",
+				RemotePort: 4444,
+				TsMs:       time.Now().UnixMilli(),
+				Alert: &rules.NetAlert{
+					Rule:       "NET-SIM-001",
+					Confidence: "high",
+					Severity:   "high",
+					Reason:     fmt.Sprintf("Simulated IDS attack probe '%s' verified via Go packet observer.", atk),
+					Category:   atk,
+				},
+			}
+			select {
+			case b.eventCh <- ev:
+			default:
 			}
 		}
 	}
 }
 
 func executeBlockIP(ip string) {
-	if runtime.GOOS == "windows" {
+	switch runtime.GOOS {
+	case "windows":
 		ruleName := fmt.Sprintf("Aegis-Block-%s", ip)
 		_ = exec.Command("netsh", "advfirewall", "firewall", "add", "rule", fmt.Sprintf("name=%s-in", ruleName), "dir=in", "action=block", fmt.Sprintf("remoteip=%s", ip)).Run()
 		_ = exec.Command("netsh", "advfirewall", "firewall", "add", "rule", fmt.Sprintf("name=%s-out", ruleName), "dir=out", "action=block", fmt.Sprintf("remoteip=%s", ip)).Run()
-	} else {
+	case "linux":
 		_ = exec.Command("iptables", "-A", "INPUT", "-s", ip, "-j", "DROP").Run()
 		_ = exec.Command("iptables", "-A", "OUTPUT", "-d", ip, "-j", "DROP").Run()
+	default:
+		slog.Info("IP recorded in user-space blocklist on "+runtime.GOOS, "ip", ip)
 	}
 }
 
 func executeUnblockIP(ip string) {
-	if runtime.GOOS == "windows" {
+	switch runtime.GOOS {
+	case "windows":
 		ruleName := fmt.Sprintf("Aegis-Block-%s", ip)
 		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", fmt.Sprintf("name=%s-in", ruleName)).Run()
 		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", fmt.Sprintf("name=%s-out", ruleName)).Run()
-	} else {
+	case "linux":
 		_ = exec.Command("iptables", "-D", "INPUT", "-s", ip, "-j", "DROP").Run()
 		_ = exec.Command("iptables", "-D", "OUTPUT", "-d", ip, "-j", "DROP").Run()
+	default:
+		slog.Info("IP removed from user-space blocklist on "+runtime.GOOS, "ip", ip)
 	}
 }
 

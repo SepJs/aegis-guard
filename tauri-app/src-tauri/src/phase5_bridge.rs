@@ -45,7 +45,7 @@ pub async fn start(state: Arc<AppState>, app: AppHandle, data_dir: std::path::Pa
             let incident = ThreatIncident {
                 id: Uuid::new_v4().to_string(), kind: "self_protection".into(), severity: Severity::High,
                 risk_score: 72.0,
-                pid: std::process::id(), ppid: 0, process: "aegis-process-engine".into(),
+                pid: std::process::id(), ppid: 0, process: "aegis-guard".into(),
                 cmdline: vec![], exe_path: None, rule: format!("{:?}", ev.kind),
                 confidence: ev.confidence.clone(), reason: ev.reason.clone(), ancestors: vec![],
                 ts: Utc.timestamp_millis_opt(ev.ts).single().unwrap_or_else(Utc::now), resolved: false, digest: String::new(),

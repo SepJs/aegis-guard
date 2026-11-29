@@ -22,6 +22,7 @@ pub struct EnvInfo {
     pub has_go: bool,
     pub go_version: String,
     pub has_git: bool,
+    pub has_prebuilt: bool,
     pub local_repo: Option<PathBuf>,
     pub default_install_dir: PathBuf,
 }
@@ -61,6 +62,7 @@ pub fn detect_environment() -> EnvInfo {
     let (has_go, go_version) = probe_tool("go", &["version"]);
     let (has_git, _) = probe_tool("git", &["--version"]);
     let local_repo = find_local_repo();
+    let has_prebuilt = local_repo.as_deref().map(has_prebuilt_bundle).unwrap_or(false);
 
     let default_install_dir = if let Some(ref repo) = local_repo {
         repo.clone()
@@ -96,6 +98,7 @@ pub fn detect_environment() -> EnvInfo {
         has_go,
         go_version,
         has_git,
+        has_prebuilt,
         local_repo,
         default_install_dir,
     }
@@ -151,6 +154,10 @@ fn check_elevated() -> bool {
             .map(|s| s.success())
             .unwrap_or(false)
     }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        false
+    }
 }
 
 fn probe_tool(bin: &str, args: &[&str]) -> (bool, String) {
@@ -187,6 +194,10 @@ fn resolve_real_home() -> Option<PathBuf> {
     {
         std::env::var("USERPROFILE").ok().map(PathBuf::from)
     }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        std::env::var("HOME").ok().map(PathBuf::from)
+    }
 }
 
 fn cargo_bin_path() -> PathBuf {
@@ -222,6 +233,11 @@ fn probe_cargo() -> (bool, String) {
     }
 }
 
+fn has_prebuilt_bundle(dir: &Path) -> bool {
+    find_desktop_bin(dir).is_some()
+        || (find_proc_engine_bin(dir).is_some() && dir.join("dist/index.html").is_file())
+}
+
 fn find_local_repo() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
@@ -240,7 +256,9 @@ fn find_local_repo() -> Option<PathBuf> {
         }
     }
     for dir in candidates {
-        if dir.join("package.json").is_file() && dir.join("tauri-app").is_dir() {
+        if (dir.join("package.json").is_file() && dir.join("tauri-app").is_dir())
+            || has_prebuilt_bundle(&dir)
+        {
             return Some(dir);
         }
     }
@@ -319,7 +337,7 @@ pub fn run_install(cfg: InstallConfig, tx: Sender<ProgressMsg>) {
     emit_step(&tx, 1, total, "Preparing Aegis-Guard workspace");
     let source_dir = if let Some(ref local) = env_info.local_repo {
         if cfg.install_dir == *local {
-            emit_log(&tx, format!("Using local repository: {}", local.display()));
+            emit_log(&tx, format!("Using local workspace: {}", local.display()));
             local.clone()
         } else {
             if let Err(e) = std::fs::create_dir_all(&cfg.install_dir) {
@@ -330,11 +348,11 @@ pub fn run_install(cfg: InstallConfig, tx: Sender<ProgressMsg>) {
                 });
                 return;
             }
-            if local.join(".git").exists() && !cfg.install_dir.join("package.json").exists() {
-                emit_log(&tx, format!("Copying source tree into {}", cfg.install_dir.display()));
+            if !has_prebuilt_bundle(&cfg.install_dir) && !cfg.install_dir.join("package.json").exists() {
+                emit_log(&tx, format!("Copying Aegis-Guard suite into {}", cfg.install_dir.display()));
                 copy_project_tree(local, &cfg.install_dir, &tx);
             }
-            if cfg.install_dir.join("package.json").exists() {
+            if cfg.install_dir.join("package.json").exists() || has_prebuilt_bundle(&cfg.install_dir) {
                 cfg.install_dir.clone()
             } else {
                 local.clone()
@@ -374,21 +392,32 @@ pub fn run_install(cfg: InstallConfig, tx: Sender<ProgressMsg>) {
         cfg.install_dir.clone()
     };
 
+    let prebuilt_ready = has_prebuilt_bundle(&source_dir);
+
     // Step 2: Check runtime prerequisites
     emit_step(&tx, 2, total, "Verifying Node.js, Rust, and Go toolchains");
-    if !env_info.has_node {
+    if !env_info.has_node && !prebuilt_ready {
         let _ = tx.send(ProgressMsg::Finished {
             success: false,
-            summary: "Node.js 20+ not found on PATH. Install Node.js first (https://nodejs.org) and retry.".into(),
+            summary: "Node.js 20+ not found on PATH and no prebuilt binaries detected. Install Node.js first (https://nodejs.org) or use a portable release archive.".into(),
             launch_target: None,
         });
         return;
     }
-    emit_log(&tx, format!("Node.js detected: {}", env_info.node_version));
+    if prebuilt_ready {
+        emit_log(&tx, "Prebuilt native binaries detected in bundle — source compilation optional.");
+    }
+    if env_info.has_node {
+        emit_log(&tx, format!("Node.js detected: {}", env_info.node_version));
+    } else {
+        emit_log(&tx, "Node.js absent — standalone native desktop binaries will be used.");
+    }
     emit_log(
         &tx,
         if env_info.has_cargo {
             format!("Rust detected: {}", env_info.rust_version)
+        } else if prebuilt_ready {
+            "Rust not required — using prebuilt native binaries.".into()
         } else {
             "Rust not detected — native Rust build skipped (console engine will run).".into()
         },
@@ -397,43 +426,64 @@ pub fn run_install(cfg: InstallConfig, tx: Sender<ProgressMsg>) {
         &tx,
         if env_info.has_go {
             format!("Go detected: {}", env_info.go_version)
+        } else if find_net_observer_bin(&source_dir).is_some() {
+            "Go not required — using prebuilt packet observer binary.".into()
         } else {
             "Go not detected — optional raw-socket packet observer skipped.".into()
         },
     );
 
-    // Step 3: Build frontend SPA & install Node dependencies
-    emit_step(&tx, 3, total, "Installing npm dependencies & building dashboard UI");
-    let npm_prog = if cfg!(windows) { "cmd" } else { "npm" };
-    let npm_install_args: &[&str] = if cfg!(windows) {
-        &["/C", "npm", "install", "--no-audit", "--no-fund"]
-    } else {
-        &["install", "--no-audit", "--no-fund"]
-    };
-    if let Err(e) = run_cmd_stream(&tx, npm_prog, npm_install_args, Some(&source_dir), &[]) {
-        let _ = tx.send(ProgressMsg::Finished {
-            success: false,
-            summary: format!("npm install failed: {}", e),
-            launch_target: None,
-        });
-        return;
-    }
-    let npm_build_args: &[&str] = if cfg!(windows) {
-        &["/C", "npm", "run", "build"]
-    } else {
-        &["run", "build"]
-    };
-    if let Err(e) = run_cmd_stream(&tx, npm_prog, npm_build_args, Some(&source_dir), &[]) {
-        let _ = tx.send(ProgressMsg::Finished {
-            success: false,
-            summary: format!("Frontend build failed: {}", e),
-            launch_target: None,
-        });
-        return;
+    // Step 3: Build frontend SPA & install Node dependencies (when Node.js available & needed)
+    emit_step(&tx, 3, total, "Preparing dashboard UI & web dependencies");
+    let has_dist = source_dir.join("dist/index.html").is_file();
+    if env_info.has_node && source_dir.join("package.json").is_file() {
+        let npm_prog = if cfg!(windows) { "cmd" } else { "npm" };
+        if !source_dir.join("node_modules").is_dir() {
+            let npm_install_args: &[&str] = if cfg!(windows) {
+                &["/C", "npm", "install", "--no-audit", "--no-fund"]
+            } else {
+                &["install", "--no-audit", "--no-fund"]
+            };
+            if let Err(e) = run_cmd_stream(&tx, npm_prog, npm_install_args, Some(&source_dir), &[]) {
+                if !prebuilt_ready {
+                    let _ = tx.send(ProgressMsg::Finished {
+                        success: false,
+                        summary: format!("npm install failed: {}", e),
+                        launch_target: None,
+                    });
+                    return;
+                }
+                emit_log(&tx, format!("Warning: npm install skipped ({}); continuing with prebuilt binaries.", e));
+            }
+        } else {
+            emit_log(&tx, "Existing node_modules detected.");
+        }
+        if !has_dist {
+            let npm_build_args: &[&str] = if cfg!(windows) {
+                &["/C", "npm", "run", "build"]
+            } else {
+                &["run", "build"]
+            };
+            if let Err(e) = run_cmd_stream(&tx, npm_prog, npm_build_args, Some(&source_dir), &[]) {
+                if !prebuilt_ready {
+                    let _ = tx.send(ProgressMsg::Finished {
+                        success: false,
+                        summary: format!("Frontend build failed: {}", e),
+                        launch_target: None,
+                    });
+                    return;
+                }
+                emit_log(&tx, format!("Warning: frontend build skipped ({}); continuing with prebuilt binaries.", e));
+            }
+        } else {
+            emit_log(&tx, "Prebuilt dashboard UI bundle (dist/) ready.");
+        }
+    } else if prebuilt_ready {
+        emit_log(&tx, "Skipping npm build (prebuilt native suite ready).");
     }
 
-    // Step 4: Build Go packet observer (optional)
-    emit_step(&tx, 4, total, "Building Go network packet observer");
+    // Step 4: Build Go packet observer (optional / skip if prebuilt)
+    emit_step(&tx, 4, total, "Preparing Go network packet observer");
     let observer_dir = source_dir.join("network-observer");
     let target_dir = source_dir.join("target");
     let _ = std::fs::create_dir_all(&target_dir);
@@ -442,7 +492,9 @@ pub fn run_install(cfg: InstallConfig, tx: Sender<ProgressMsg>) {
     } else {
         target_dir.join("aegis-network-observer")
     };
-    if env_info.has_go && observer_dir.is_dir() {
+    if find_net_observer_bin(&source_dir).is_some() {
+        emit_log(&tx, "Prebuilt Go network observer binary ready.");
+    } else if env_info.has_go && observer_dir.is_dir() {
         let out_arg = format!(
             "../target/{}",
             observer_out
@@ -463,21 +515,27 @@ pub fn run_install(cfg: InstallConfig, tx: Sender<ProgressMsg>) {
         emit_log(&tx, "Skipping Go observer build.");
     }
 
-    // Step 5: Build Rust engines & native Tauri desktop binary
-    emit_step(&tx, 5, total, "Building native Rust engine & desktop application");
+    // Step 5: Build Rust engines & native Tauri desktop binary (or use prebuilt)
+    emit_step(&tx, 5, total, "Preparing native Rust engine & desktop application");
     let cargo = cargo_bin_path();
     let cargo_str = cargo.to_string_lossy().to_string();
-    if env_info.has_cargo {
-        if let Err(e) = run_cmd_stream(&tx, &cargo_str, &["build", "--release", "-p", "process-engine"], Some(&source_dir), &[]) {
-            emit_log(&tx, format!("Warning: process-engine build skipped ({}).", e));
+    let has_desktop_bin = find_desktop_bin(&source_dir).is_some();
+    let has_proc_bin = find_proc_engine_bin(&source_dir).is_some();
+    if has_proc_bin && (cfg.mode == InstallMode::Console || has_desktop_bin) {
+        emit_log(&tx, "Prebuilt Rust desktop & process-engine binaries ready.");
+    } else if env_info.has_cargo && source_dir.join("Cargo.toml").is_file() {
+        if !has_proc_bin {
+            if let Err(e) = run_cmd_stream(&tx, &cargo_str, &["build", "--release", "-p", "process-engine"], Some(&source_dir), &[]) {
+                emit_log(&tx, format!("Warning: process-engine build skipped ({}).", e));
+            }
         }
-        if cfg.mode == InstallMode::Desktop {
+        if cfg.mode == InstallMode::Desktop && !has_desktop_bin {
             if let Err(e) = run_cmd_stream(&tx, &cargo_str, &["build", "--release", "-p", "aegis-guard"], Some(&source_dir), &[]) {
                 emit_log(&tx, format!("Warning: native desktop build error: {}. Console launcher remains active.", e));
             }
         }
     } else {
-        emit_log(&tx, "Rust toolchain absent — skipping native binary compilation.");
+        emit_log(&tx, "Rust toolchain absent — using existing binaries or console mode.");
     }
 
     // Step 6: Install launchers, shortcuts & data vaults
@@ -511,6 +569,7 @@ fn copy_project_tree(src: &Path, dst: &Path, tx: &Sender<ProgressMsg>) {
         "Cargo.toml",
         "README.md",
         "INSTALLATION.md",
+        "dist",
         "crates",
         "tauri-app",
         "network-observer",
@@ -528,6 +587,41 @@ fn copy_project_tree(src: &Path, dst: &Path, tx: &Sender<ProgressMsg>) {
             }
         } else if s.is_file() {
             let _ = std::fs::copy(&s, &d);
+        }
+    }
+
+    // Also preserve prebuilt release binaries so portable bundles install offline
+    let release_dst = dst.join("target/release");
+    let _ = std::fs::create_dir_all(&release_dst);
+    for bin_name in [
+        "Aegis-Guard",
+        "Aegis-Guard.exe",
+        "aegis-process-engine",
+        "aegis-process-engine.exe",
+        "aegis-installer",
+        "aegis-installer.exe",
+    ] {
+        for cand in [
+            src.join(bin_name),
+            src.join("target/release").join(bin_name),
+            src.join("tauri-app/src-tauri/target/release").join(bin_name),
+        ] {
+            if cand.is_file() {
+                let _ = std::fs::copy(&cand, release_dst.join(bin_name));
+                break;
+            }
+        }
+    }
+    for obs_name in ["aegis-network-observer", "aegis-network-observer.exe"] {
+        for cand in [
+            src.join(obs_name),
+            src.join("target").join(obs_name),
+            src.join("target/release").join(obs_name),
+        ] {
+            if cand.is_file() {
+                let _ = std::fs::copy(&cand, dst.join("target").join(obs_name));
+                break;
+            }
         }
     }
 }
@@ -560,12 +654,49 @@ fn find_desktop_bin(source_dir: &Path) -> Option<PathBuf> {
     };
     for name in names {
         for cand in [
+            source_dir.join(name),
             source_dir.join("target/release").join(name),
             source_dir.join("tauri-app/src-tauri/target/release").join(name),
         ] {
             if cand.is_file() {
                 return Some(cand);
             }
+        }
+    }
+    None
+}
+
+fn find_proc_engine_bin(source_dir: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "aegis-process-engine.exe"
+    } else {
+        "aegis-process-engine"
+    };
+    for cand in [
+        source_dir.join(name),
+        source_dir.join("target/release").join(name),
+        source_dir.join("target").join(name),
+    ] {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn find_net_observer_bin(source_dir: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "aegis-network-observer.exe"
+    } else {
+        "aegis-network-observer"
+    };
+    for cand in [
+        source_dir.join(name),
+        source_dir.join("target").join(name),
+        source_dir.join("target/release").join(name),
+    ] {
+        if cand.is_file() {
+            return Some(cand);
         }
     }
     None
@@ -600,8 +731,7 @@ fn install_launchers_and_shortcuts(
             }
         }
 
-        let proc_bin = source_dir.join("target/release/aegis-process-engine");
-        if proc_bin.is_file() {
+        if let Some(proc_bin) = find_proc_engine_bin(source_dir) {
             let dst = bin_dir.join("aegis-process-engine");
             if std::fs::copy(&proc_bin, &dst).is_ok() {
                 let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
@@ -609,8 +739,7 @@ fn install_launchers_and_shortcuts(
             }
         }
 
-        let obs_bin = source_dir.join("target/aegis-network-observer");
-        if obs_bin.is_file() {
+        if let Some(obs_bin) = find_net_observer_bin(source_dir) {
             let dst = bin_dir.join("aegis-network-observer");
             if std::fs::copy(&obs_bin, &dst).is_ok() {
                 let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
@@ -795,13 +924,16 @@ pub fn run_uninstall(install_dir: PathBuf, tx: Sender<ProgressMsg>) {
             PathBuf::from("/usr/local/bin/aegis-process-engine"),
             PathBuf::from("/usr/local/bin/aegis-network-observer"),
             PathBuf::from("/usr/share/applications/aegis-guard.desktop"),
+            PathBuf::from("/usr/share/icons/hicolor/128x128/apps/aegis-guard.png"),
         ];
-        if let Ok(home) = std::env::var("HOME") {
-            let h = PathBuf::from(home);
+        if let Some(h) = resolve_real_home() {
             bins.push(h.join(".local/bin/aegis-guard"));
             bins.push(h.join(".local/bin/aegis-guard-desktop"));
             bins.push(h.join(".local/bin/aegis-guard-bin"));
+            bins.push(h.join(".local/bin/aegis-process-engine"));
+            bins.push(h.join(".local/bin/aegis-network-observer"));
             bins.push(h.join(".local/share/applications/aegis-guard.desktop"));
+            bins.push(h.join(".local/share/icons/aegis-guard.png"));
         }
         for b in bins {
             if b.exists() {
@@ -830,8 +962,7 @@ pub fn launch_installed_app(target: Option<PathBuf>, install_dir: &Path) {
         if bin.is_file() {
             #[cfg(unix)]
             {
-                let _ = Command::new("bash")
-                    .arg(bin)
+                let _ = Command::new(bin)
                     .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
                     .spawn();
                 return;
