@@ -111,136 +111,139 @@ export default function AuditLogPanel() {
         </div>
       )}
 
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "minmax(150px, 180px) minmax(130px, 165px) 64px 86px 1fr 78px",
-          padding: "6px 14px",
-          gap: 10,
-          fontSize: 10,
-          fontWeight: 600,
-          color: "var(--tx2)",
-          letterSpacing: ".06em",
-          textTransform: "uppercase",
-          borderBottom: "1px solid var(--border)",
-          background: "var(--bg1)",
-          flexShrink: 0,
-        }}
-      >
-        <span>ACTION</span>
-        <span>PROCESS</span>
-        <span>PID</span>
-        <span>STATUS</span>
-        <span>OUTCOME</span>
-        <span style={{ textAlign: "right" }}>TIME</span>
-      </div>
+      <div className="table-scroll-x">
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "minmax(150px, 180px) minmax(130px, 165px) 64px 86px 1fr 78px",
+            minWidth: 760,
+            padding: "6px 14px",
+            gap: 10,
+            fontSize: 10,
+            fontWeight: 600,
+            color: "var(--tx2)",
+            letterSpacing: ".06em",
+            textTransform: "uppercase",
+            borderBottom: "1px solid var(--border)",
+            background: "var(--bg1)",
+            flexShrink: 0,
+          }}
+        >
+          <span>ACTION</span>
+          <span>PROCESS</span>
+          <span>PID</span>
+          <span>STATUS</span>
+          <span>OUTCOME</span>
+          <span style={{ textAlign: "right" }}>TIME</span>
+        </div>
 
-      <div style={{ flex: 1, overflowY: "auto" }}>
-        {filtered.length === 0 ? (
-          <div className="empty-state">
-            <span className="empty-icon">◈</span>
-            {entries.length === 0 ? "NO ACTIVE DEFENSE ACTIONS YET" : "NO AUDIT ENTRIES MATCHING FILTER"}
-          </div>
-        ) : (
-          filtered.map((e) => {
-            const isSelected = selectedId === e.id;
-            return (
-              <div key={e.id} style={{ borderBottom: "1px solid rgba(37,37,50,.45)" }}>
-                <button
-                  type="button"
-                  aria-expanded={isSelected}
-                  onClick={() => setSelectedId(isSelected ? null : e.id)}
-                  style={{
-                    width: "100%",
-                    textAlign: "left",
-                    display: "grid",
-                    gridTemplateColumns: "minmax(150px, 180px) minmax(130px, 165px) 64px 86px 1fr 78px",
-                    padding: "8px 14px",
-                    alignItems: "center",
-                    gap: 10,
-                    fontSize: 11,
-                    background: isSelected ? "var(--bg3)" : "transparent",
-                  }}
-                >
-                  <span
-                    title={e.action.toUpperCase()}
+        <div style={{ flex: 1, overflowY: "auto", minWidth: 760 }}>
+          {filtered.length === 0 ? (
+            <div className="empty-state">
+              <span className="empty-icon">◈</span>
+              {entries.length === 0 ? "NO ACTIVE DEFENSE ACTIONS YET" : "NO AUDIT ENTRIES MATCHING FILTER"}
+            </div>
+          ) : (
+            filtered.map((e) => {
+              const isSelected = selectedId === e.id;
+              return (
+                <div key={e.id} style={{ borderBottom: "1px solid rgba(37,37,50,.45)" }}>
+                  <button
+                    type="button"
+                    aria-expanded={isSelected}
+                    onClick={() => setSelectedId(isSelected ? null : e.id)}
                     style={{
-                      fontFamily: "var(--mono)",
-                      fontSize: 10,
-                      color: actionColor(e.action),
-                      fontWeight: 700,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
+                      width: "100%",
+                      textAlign: "left",
+                      display: "grid",
+                      gridTemplateColumns: "minmax(150px, 180px) minmax(130px, 165px) 64px 86px 1fr 78px",
+                      padding: "8px 14px",
+                      alignItems: "center",
+                      gap: 10,
+                      fontSize: 11,
+                      background: isSelected ? "var(--bg3)" : "transparent",
                     }}
                   >
-                    {e.action.toUpperCase()}
-                  </span>
-                  <span title={e.process} style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {e.process}
-                  </span>
-                  <span style={{ color: "var(--tx2)", fontFamily: "var(--mono)", fontSize: 10.5 }}>{e.pid}</span>
-                  <span style={{ color: statusColor(e.status), fontSize: 10, fontWeight: 700, letterSpacing: ".05em" }}>
-                    {e.status.toUpperCase()}
-                  </span>
-                  <span style={{ color: "var(--tx1)", fontSize: 10.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {e.outcome ?? e.note}
-                  </span>
-                  <span style={{ color: "var(--tx2)", fontSize: 10, fontFamily: "var(--mono)", whiteSpace: "nowrap", textAlign: "right" }}>
-                    {new Date(e.ts_before).toLocaleTimeString("en-GB", { hour12: false })}
-                  </span>
-                </button>
+                    <span
+                      title={e.action.toUpperCase()}
+                      style={{
+                        fontFamily: "var(--mono)",
+                        fontSize: 10,
+                        color: actionColor(e.action),
+                        fontWeight: 700,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {e.action.toUpperCase()}
+                    </span>
+                    <span title={e.process} style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {e.process}
+                    </span>
+                    <span style={{ color: "var(--tx2)", fontFamily: "var(--mono)", fontSize: 10.5 }}>{e.pid}</span>
+                    <span style={{ color: statusColor(e.status), fontSize: 10, fontWeight: 700, letterSpacing: ".05em" }}>
+                      {e.status.toUpperCase()}
+                    </span>
+                    <span style={{ color: "var(--tx1)", fontSize: 10.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {e.outcome ?? e.note}
+                    </span>
+                    <span style={{ color: "var(--tx2)", fontSize: 10, fontFamily: "var(--mono)", whiteSpace: "nowrap", textAlign: "right" }}>
+                      {new Date(e.ts_before).toLocaleTimeString("en-GB", { hour12: false })}
+                    </span>
+                  </button>
 
-                {isSelected && (
-                  <div
-                    style={{
-                      padding: "10px 16px 12px",
-                      background: "rgba(7,7,10,.85)",
-                      borderLeft: "2px solid var(--v)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 5,
-                      fontSize: 10.5,
-                    }}
-                  >
-                    <div className="meta-row">
-                      <span className="meta-label">PREV HASH</span>
-                      <code className="meta-code">{e.prev_digest}</code>
-                    </div>
-                    <div className="meta-row">
-                      <span className="meta-label">ENTRY HASH</span>
-                      <code className="meta-code" style={{ color: "var(--teall)" }}>
-                        {e.digest}
-                      </code>
-                      <button
-                        type="button"
-                        className="sm-btn sm-btn--compact"
-                        style={{ marginLeft: "auto" }}
-                        onClick={() => {
-                          navigator.clipboard?.writeText(e.digest).catch(() => {});
-                          setCopiedId(e.id);
-                          setTimeout(() => setCopiedId(null), 2000);
-                        }}
-                      >
-                        {copiedId === e.id ? "✓ Copied" : "Copy Digest"}
-                      </button>
-                    </div>
-                    <div className="meta-row">
-                      <span className="meta-label">NOTE</span>
-                      <span className="meta-val">{e.note}</span>
-                    </div>
-                    {e.incident_id && (
+                  {isSelected && (
+                    <div
+                      style={{
+                        padding: "10px 16px 12px",
+                        background: "rgba(7,7,10,.85)",
+                        borderLeft: "2px solid var(--v)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                        fontSize: 10.5,
+                      }}
+                    >
                       <div className="meta-row">
-                        <span className="meta-label">INCIDENT</span>
-                        <code className="meta-code">{e.incident_id}</code>
+                        <span className="meta-label">PREV HASH</span>
+                        <code className="meta-code">{e.prev_digest}</code>
                       </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })
-        )}
+                      <div className="meta-row">
+                        <span className="meta-label">ENTRY HASH</span>
+                        <code className="meta-code" style={{ color: "var(--teall)" }}>
+                          {e.digest}
+                        </code>
+                        <button
+                          type="button"
+                          className="sm-btn sm-btn--compact"
+                          style={{ marginLeft: "auto" }}
+                          onClick={() => {
+                            navigator.clipboard?.writeText(e.digest).catch(() => {});
+                            setCopiedId(e.id);
+                            setTimeout(() => setCopiedId(null), 2000);
+                          }}
+                        >
+                          {copiedId === e.id ? "✓ Copied" : "Copy Digest"}
+                        </button>
+                      </div>
+                      <div className="meta-row">
+                        <span className="meta-label">NOTE</span>
+                        <span className="meta-val">{e.note}</span>
+                      </div>
+                      {e.incident_id && (
+                        <div className="meta-row">
+                          <span className="meta-label">INCIDENT</span>
+                          <code className="meta-code">{e.incident_id}</code>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
     </div>
   );

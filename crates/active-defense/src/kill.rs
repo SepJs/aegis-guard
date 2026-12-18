@@ -40,9 +40,12 @@ pub async fn kill_process(pid: u32, name: String) -> Result<ActionResult, Respon
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         info!(pid, name = %name, "terminating Windows process via taskkill");
         let status = tokio::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/F", "/T"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output().await
             .map_err(|e| ResponseError::ExecutionFailed(format!("taskkill execution failed: {}", e)))?;
         if !status.status.success() {
@@ -115,8 +118,11 @@ fn proc_exists(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {}", pid)])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
             .unwrap_or(false)

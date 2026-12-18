@@ -11,41 +11,52 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
     const ua = navigator.userAgent.toLowerCase();
     if (ua.includes("win")) {
       setPlatform("windows");
-      setDetectedOs("Microsoft Windows (x64 / ARM64)");
+      setDetectedOs("Microsoft Windows (Win64 & Win32)");
     } else if (ua.includes("mac")) {
       setPlatform("macos");
-      setDetectedOs("Apple macOS (Apple Silicon & Intel)");
+      setDetectedOs("Apple macOS Universal (Apple Silicon & Intel)");
     } else {
       setPlatform("linux");
-      setDetectedOs("Linux (Ubuntu, Debian, Fedora, Arch, Alpine)");
+      setDetectedOs("Linux (AppImage, APT .deb, RPM .rpm, Arch .pkg.tar.zst)");
     }
   }, []);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
   const commands: Record<
     TargetPlatform,
-    { remote: string; guiLocal: string; consoleLocal: string; file: string }
+    { remote: string; guiLocal: string; consoleLocal: string; file: string; packages: string }
   > = {
     linux: {
       remote:
         "curl -fsSL https://raw.githubusercontent.com/SepJs/aegis-guard/main/installers/install-linux.sh | sudo bash -s -- --yes",
-      guiLocal: "bash install-gui.sh   # Opens native GTK3 GUI installer",
-      consoleLocal: "bash installers/install-linux.sh --console --yes",
+      guiLocal: "chmod +x Aegis-Guard_*_amd64.AppImage && ./Aegis-Guard_*_amd64.AppImage",
+      consoleLocal: "sudo apt install ./Aegis-Guard_*_amd64.deb   # or dnf / pacman -U",
       file: "install-linux.sh",
+      packages: "AppImage • APT (.deb) • RPM (.rpm) • Arch (.pkg.tar.zst)",
     },
     macos: {
       remote:
         "curl -fsSL https://raw.githubusercontent.com/SepJs/aegis-guard/main/installers/install-macos.sh | bash -s -- --yes",
-      guiLocal: "bash install-gui.sh   # Builds & opens GTK+3 GUI installer",
+      guiLocal: "open Aegis-Guard_*_macos-universal.dmg   # Drag to Applications",
       consoleLocal: "bash installers/install-macos.sh --console --yes",
       file: "install-macos.sh",
+      packages: "macOS Universal (.dmg)",
     },
     windows: {
       remote:
         'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SepJs/aegis-guard/main/installers/install-windows.ps1 | iex"',
       guiLocal:
-        "aegis-installer.exe   # Or run install-windows.bat as Administrator",
+        "Aegis-Guard_1.2.0_win64-setup.exe   # Or Aegis-Guard_1.2.0_win32-setup.exe",
       consoleLocal: ".\\installers\\install-windows.ps1 -ConsoleOnly",
       file: "install-windows.bat",
+      packages: "Win64 Setup (.exe) • Win32 Setup (.exe)",
     },
   };
 
@@ -109,6 +120,9 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
     >
       <div
         id="install-modal-box"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="install-modal-title"
         style={{
           width: "min(690px, 94vw)",
           background: "var(--bg1)",
@@ -122,11 +136,11 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
       >
         <div className="modal-header">
           <div>
-            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "var(--tx0)" }}>
-              Cross-Platform GTK3 GUI &amp; Console Installer
+            <h2 id="install-modal-title" style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "var(--tx0)" }}>
+              Official Release Packages &amp; Installer
             </h2>
             <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--tx2)" }}>
-              Graphical setup wizard (GTK3) and automated CLI scripts for Linux, macOS &amp; Windows (v1.2.0)
+              Clean native builds for AppImage, APT, RPM, Arch, Win64, Win32 &amp; macOS (v1.2.0)
             </p>
           </div>
           <button
@@ -193,12 +207,12 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
               gap: 10,
             }}
           >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
               <span style={{ fontSize: 13, fontWeight: 600, color: "var(--tx0)" }}>
-                GTK3 Graphical Installer Wizard (Recommended)
+                Direct Package Install
               </span>
               <span className="mono" style={{ fontSize: 10, color: "var(--teall)" }}>
-                aegis-installer
+                {current.packages}
               </span>
             </div>
 

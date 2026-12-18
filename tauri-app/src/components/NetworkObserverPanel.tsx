@@ -10,6 +10,7 @@ import type {
   NetworkMetrics,
   PacketInspectionSnapshot,
   PacketInspectorConfig,
+  UrlAnalysisResult,
 } from "../types";
 
 function fmtNetBytes(b: number): string {
@@ -41,6 +42,9 @@ export default function NetworkObserverPanel() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [manualIp, setManualIp] = useState("");
+  const [linkQuery, setLinkQuery] = useState("");
+  const [linkVerdict, setLinkVerdict] = useState<UrlAnalysisResult | null>(null);
+  const [linkChecking, setLinkChecking] = useState(false);
 
   async function loadData() {
     try {
@@ -162,6 +166,22 @@ export default function NetworkObserverPanel() {
       setTimeout(() => setStatusMsg(null), 3000);
     } catch (err: any) {
       setErrorMsg(`Packet inspector update failed: ${err?.message || String(err)}`);
+    }
+  }
+
+  async function handleQuickLinkAnalyze() {
+    const raw = linkQuery.trim();
+    if (!raw) return;
+    setLinkChecking(true);
+    setErrorMsg(null);
+    try {
+      const res = await invoke<UrlAnalysisResult>("analyze_url", { url: raw });
+      setLinkVerdict(res);
+      await loadData();
+    } catch (err: any) {
+      setErrorMsg(`URL check failed: ${err?.message || String(err)}`);
+    } finally {
+      setLinkChecking(false);
     }
   }
 
@@ -314,7 +334,7 @@ export default function NetworkObserverPanel() {
             className={`seg-tab ${subTab === "dns" ? "seg-tab--active" : ""}`}
             onClick={() => setSubTab("dns")}
           >
-            DNS ({dnsQueries.length})
+            DNS &amp; URLs ({dnsQueries.length})
           </button>
           <button
             type="button"
@@ -368,11 +388,12 @@ export default function NetworkObserverPanel() {
 
       {/* Subtab 1: Connections */}
       {subTab === "connections" && (
-        <div style={{ display: "flex", flexDirection: "column", flex: 1, overflow: "hidden" }}>
+        <div className="table-scroll-x">
           <div
             style={{
               display: "grid",
               gridTemplateColumns: "55px 150px 160px 110px 95px 120px 1fr 85px",
+              minWidth: 940,
               padding: "7px 16px",
               fontSize: 10,
               color: "var(--tx2)",
@@ -394,7 +415,7 @@ export default function NetworkObserverPanel() {
             <span style={{ textAlign: "right" }}>ACTION</span>
           </div>
 
-          <div style={{ flex: 1, overflowY: "auto" }}>
+          <div style={{ flex: 1, overflowY: "auto", minWidth: 940 }}>
             {filteredConns.length === 0 ? (
               <div className="empty-state">
                 <span className="empty-icon">◈</span>
@@ -597,30 +618,32 @@ export default function NetworkObserverPanel() {
                     No anomalous L3/L4 flows, half-open SYN floods, C2 sockets, or horizontal port sweeps observed.
                   </div>
                 ) : (
-                  <div>
-                    {packetSnapshot.flow_findings.map((f) => (
-                      <div
-                        key={f.id}
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "95px 110px 150px 150px 1fr 110px",
-                          padding: "8px 14px",
-                          borderBottom: "1px solid var(--border)",
-                          fontSize: 10,
-                          alignItems: "center",
-                          gap: 8,
-                        }}
-                      >
-                        <span style={{ fontWeight: 700, color: f.severity === "critical" ? "var(--redl)" : "var(--amberl)" }}>
-                          {f.rule}
-                        </span>
-                        <span style={{ color: "var(--tx)" }}>{f.process} ({f.pid})</span>
-                        <span style={{ fontFamily: "var(--mono)", color: "var(--tx2)" }}>{f.src_endpoint}</span>
-                        <span style={{ fontFamily: "var(--mono)", color: "var(--redl)" }}>{f.dst_endpoint}</span>
-                        <span style={{ color: "var(--tx1)" }}>{f.summary}</span>
-                        <span style={{ textAlign: "right", fontWeight: 700, color: "var(--teall)" }}>{f.action_taken}</span>
-                      </div>
-                    ))}
+                  <div style={{ overflowX: "auto" }}>
+                    <div style={{ minWidth: 760 }}>
+                      {packetSnapshot.flow_findings.map((f) => (
+                        <div
+                          key={f.id}
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "95px 110px 150px 150px 1fr 110px",
+                            padding: "8px 14px",
+                            borderBottom: "1px solid var(--border)",
+                            fontSize: 10,
+                            alignItems: "center",
+                            gap: 8,
+                          }}
+                        >
+                          <span style={{ fontWeight: 700, color: f.severity === "critical" ? "var(--redl)" : "var(--amberl)" }}>
+                            {f.rule}
+                          </span>
+                          <span style={{ color: "var(--tx)" }}>{f.process} ({f.pid})</span>
+                          <span style={{ fontFamily: "var(--mono)", color: "var(--tx2)" }}>{f.src_endpoint}</span>
+                          <span style={{ fontFamily: "var(--mono)", color: "var(--redl)" }}>{f.dst_endpoint}</span>
+                          <span style={{ color: "var(--tx1)" }}>{f.summary}</span>
+                          <span style={{ textAlign: "right", fontWeight: 700, color: "var(--teall)" }}>{f.action_taken}</span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -633,24 +656,28 @@ export default function NetworkObserverPanel() {
                 {packetSnapshot.arp_table.length === 0 ? (
                   <div style={{ padding: 14, fontSize: 10, color: "var(--tx2)" }}>No ARP neighbor entries present on host interface.</div>
                 ) : (
-                  packetSnapshot.arp_table.map((a, idx) => (
-                    <div
-                      key={`${a.ip}-${idx}`}
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "150px 180px 100px 1fr",
-                        padding: "6px 14px",
-                        borderBottom: "1px solid var(--border)",
-                        fontSize: 10,
-                        fontFamily: "var(--mono)",
-                      }}
-                    >
-                      <span>{a.ip}</span>
-                      <span style={{ color: "var(--teall)" }}>{a.hw_addr}</span>
-                      <span>{a.device}</span>
-                      <span style={{ color: "var(--tx2)" }}>flags {a.flags}</span>
+                  <div style={{ overflowX: "auto" }}>
+                    <div style={{ minWidth: 540 }}>
+                      {packetSnapshot.arp_table.map((a, idx) => (
+                        <div
+                          key={`${a.ip}-${idx}`}
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "150px 180px 100px 1fr",
+                            padding: "6px 14px",
+                            borderBottom: "1px solid var(--border)",
+                            fontSize: 10,
+                            fontFamily: "var(--mono)",
+                          }}
+                        >
+                          <span>{a.ip}</span>
+                          <span style={{ color: "var(--teall)" }}>{a.hw_addr}</span>
+                          <span>{a.device}</span>
+                          <span style={{ color: "var(--tx2)" }}>flags {a.flags}</span>
+                        </div>
+                      ))}
                     </div>
-                  ))
+                  </div>
                 )}
               </div>
             </>
@@ -727,31 +754,33 @@ export default function NetworkObserverPanel() {
             </div>
           </div>
 
-          {/* Table Header */}
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "130px 170px 140px 130px 1fr 140px",
-              padding: "7px 16px",
-              fontSize: 10,
-              color: "var(--tx2)",
-              letterSpacing: ".08em",
-              textTransform: "uppercase",
-              borderBottom: "1px solid var(--border)",
-              background: "var(--bg1)",
-              flexShrink: 0,
-              fontWeight: 600,
-            }}
-          >
-            <span>ATTACK TYPE</span>
-            <span>SOURCE &amp; PORT</span>
-            <span>TARGET DEST</span>
-            <span>SEVERITY / PROTO</span>
-            <span>IDS PACKET FORENSICS &amp; SIGNATURE</span>
-            <span style={{ textAlign: "right" }}>DEFENSE ACTION</span>
-          </div>
+          {/* Table Header & Rows */}
+          <div className="table-scroll-x">
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "130px 170px 140px 130px 1fr 140px",
+                minWidth: 860,
+                padding: "7px 16px",
+                fontSize: 10,
+                color: "var(--tx2)",
+                letterSpacing: ".08em",
+                textTransform: "uppercase",
+                borderBottom: "1px solid var(--border)",
+                background: "var(--bg1)",
+                flexShrink: 0,
+                fontWeight: 600,
+              }}
+            >
+              <span>ATTACK TYPE</span>
+              <span>SOURCE &amp; PORT</span>
+              <span>TARGET DEST</span>
+              <span>SEVERITY / PROTO</span>
+              <span>IDS PACKET FORENSICS &amp; SIGNATURE</span>
+              <span style={{ textAlign: "right" }}>DEFENSE ACTION</span>
+            </div>
 
-          <div style={{ flex: 1, overflowY: "auto" }}>
+            <div style={{ flex: 1, overflowY: "auto", minWidth: 860 }}>
             {attacks.length === 0 ? (
               <div style={{ padding: 32, textAlign: "center", color: "var(--tx2)", fontSize: 12 }}>
                 No real network attacks or suspicious socket/ARP anomalies detected on host interfaces.
@@ -785,6 +814,16 @@ export default function NetworkObserverPanel() {
                           ? "Reverse TCP C2"
                           : a.attack_type === "DNS_TUNNEL_EXFIL"
                           ? "DNS Exfiltration"
+                          : a.attack_type === "SSRF_METADATA"
+                          ? "Cloud Metadata SSRF"
+                          : a.attack_type === "LATERAL_MOVEMENT"
+                          ? "Lateral Movement"
+                          : a.attack_type === "CLEARTEXT_PROTOCOL"
+                          ? "Cleartext Protocol"
+                          : a.attack_type === "URL_THREAT"
+                          ? "Malicious URL / Phish"
+                          : a.attack_type === "HIGH_RETRANS_ANOMALY"
+                          ? "TCP Retrans Spike"
                           : a.attack_type}
                       </div>
                       <div style={{ fontSize: 10, color: "var(--tx2)", textTransform: "uppercase" }}>{a.attack_type}</div>
@@ -872,17 +911,72 @@ export default function NetworkObserverPanel() {
                 );
               })
             )}
+            </div>
           </div>
         </div>
       )}
 
-      {/* Subtab 3: DNS Queries */}
+      {/* Subtab 3: DNS Queries & Inline URL Inspector */}
       {subTab === "dns" && (
-        <div style={{ display: "flex", flexDirection: "column", flex: 1, overflow: "hidden" }}>
+        <div className="table-scroll-x">
+          <div style={{ padding: "10px 16px", background: "var(--bg1)", borderBottom: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <span style={{ fontSize: 10, fontWeight: 700, color: "var(--tx2)", letterSpacing: ".06em", textTransform: "uppercase" }}>
+                Quick URL / DNS Check
+              </span>
+              <input
+                type="text"
+                className="search-input"
+                style={{ flex: 1, minWidth: 240, width: "auto", fontFamily: "var(--mono)" }}
+                placeholder="Analyze URL or domain (e.g. https://apple.com@evil.xyz/login or xn--pypal-4ve.com)…"
+                value={linkQuery}
+                onChange={(e) => setLinkQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleQuickLinkAnalyze();
+                }}
+              />
+              <button
+                type="button"
+                className="action-btn action-btn--primary"
+                disabled={linkChecking || !linkQuery.trim()}
+                onClick={handleQuickLinkAnalyze}
+              >
+                {linkChecking ? "SCANNING…" : "INSPECT LINK"}
+              </button>
+            </div>
+            {linkVerdict && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                  padding: "7px 10px",
+                  borderRadius: 4,
+                  fontSize: 11,
+                  border: `1px solid ${linkVerdict.risk_score >= 60 ? "var(--red)" : linkVerdict.risk_score >= 30 ? "var(--amber)" : "var(--teal)"}`,
+                  background: linkVerdict.risk_score >= 60 ? "rgba(220,38,38,.08)" : linkVerdict.risk_score >= 30 ? "rgba(245,158,11,.08)" : "rgba(13,148,136,.08)",
+                }}
+              >
+                <span>
+                  <strong style={{ color: linkVerdict.risk_score >= 60 ? "var(--redl)" : linkVerdict.risk_score >= 30 ? "var(--amberl)" : "var(--teall)" }}>
+                    [{linkVerdict.verdict} · {linkVerdict.risk_score}/100]
+                  </strong>{" "}
+                  {linkVerdict.explanation}
+                </span>
+                <span style={{ fontFamily: "var(--mono)", fontSize: 10, color: "var(--tx2)" }}>
+                  {linkVerdict.flags.join(" · ") || "CLEAN"}
+                </span>
+              </div>
+            )}
+          </div>
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "80px 220px 60px 140px 120px 1fr",
+              gridTemplateColumns: "80px minmax(260px, 1.6fr) 60px 140px 120px 120px",
+              gap: 10,
+              minWidth: 820,
               padding: "7px 16px",
               fontSize: 9,
               color: "var(--tx2)",
@@ -895,14 +989,14 @@ export default function NetworkObserverPanel() {
             }}
           >
             <span>TIME</span>
-            <span>QUERY DOMAIN</span>
+            <span>QUERY DOMAIN / URL</span>
             <span>TYPE</span>
             <span>RESOLVED IP</span>
             <span>PROCESS</span>
             <span>VERDICT</span>
           </div>
 
-          <div style={{ flex: 1, overflowY: "auto" }}>
+          <div style={{ flex: 1, overflowY: "auto", minWidth: 820 }}>
             {dnsQueries.length === 0 ? (
               <div className="empty-state">
                 <span className="empty-icon">◈</span>
@@ -916,7 +1010,8 @@ export default function NetworkObserverPanel() {
                     key={q.id}
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "80px 220px 60px 140px 120px 1fr",
+                      gridTemplateColumns: "80px minmax(260px, 1.6fr) 60px 140px 120px 120px",
+                      gap: 10,
                       padding: "8px 16px",
                       borderBottom: "1px solid var(--border)",
                       alignItems: "center",
@@ -928,7 +1023,17 @@ export default function NetworkObserverPanel() {
                     <span style={{ color: "var(--tx2)", fontSize: 10 }}>
                       {new Date(q.ts).toLocaleTimeString("en-GB", { hour12: false })}
                     </span>
-                    <span style={{ color: isBad ? "var(--redl)" : "var(--tx)", fontWeight: isBad ? 700 : 400, fontFamily: "var(--mono)", fontSize: 11 }}>
+                    <span
+                      title={q.query}
+                      style={{
+                        color: isBad ? "var(--redl)" : "var(--tx)",
+                        fontWeight: isBad ? 700 : 400,
+                        fontFamily: "var(--mono)",
+                        fontSize: 11,
+                        minWidth: 0,
+                        overflowWrap: "anywhere",
+                      }}
+                    >
                       {q.query}
                     </span>
                     <span style={{ color: "var(--tx2)", fontSize: 10 }}>{q.qtype}</span>

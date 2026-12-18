@@ -141,7 +141,7 @@ fn resolve_writable_data_dir(app: &tauri::App) -> PathBuf {
 }
 
 fn ensure_socket_dir_permissions(socket_path: &str) -> String {
-    if socket_path.contains(':') || cfg!(windows) {
+    if socket_path.parse::<std::net::SocketAddr>().is_ok() || cfg!(windows) {
         return socket_path.to_string();
     }
     let dir = std::path::Path::new(socket_path)
@@ -233,6 +233,8 @@ pub fn run() {
                 AppState::load_persisted(&data_dir, "malware_results.json");
             let blocked_set: HashSet<String> = net_config.blocked_ip_list.iter().cloned().collect();
 
+            let auto_rem = settings.auto_remediation_enabled;
+            let scanned_init = malware_results.len() as u64;
             let state = Arc::new(AppState {
                 journal: Mutex::new(journal),
                 response_engine: engine,
@@ -243,8 +245,8 @@ pub fn run() {
                 net_config: Mutex::new(net_config),
                 blocked_ips: Mutex::new(blocked_set),
                 malware_results: Mutex::new(malware_results),
-                auto_remediation: Mutex::new(true),
-                files_scanned: Mutex::new(0),
+                auto_remediation: Mutex::new(auto_rem),
+                files_scanned: Mutex::new(scanned_init),
                 threats_blocked: Mutex::new(0),
                 last_pruned_ts: Mutex::new(None),
                 packets_inspected: Mutex::new(0),
@@ -403,8 +405,13 @@ pub fn run() {
             commands::remove_from_whitelist,
             commands::get_ioc_stats,
             commands::check_ioc_manual,
+            commands::analyze_url,
+            commands::list_threat_intel,
+            commands::add_custom_ioc,
+            commands::remove_custom_ioc,
             commands::list_canaries,
             commands::create_canary,
+            commands::rearm_canary,
             commands::delete_canary,
             commands::get_behavioral_stats,
             commands::trust_user_app,

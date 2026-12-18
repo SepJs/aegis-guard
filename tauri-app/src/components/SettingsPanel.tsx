@@ -591,7 +591,7 @@ export default function SettingsPanel() {
             </button>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+          <div className="responsive-two-col">
             <div>
               <label htmlFor="select-retention-days" style={{ fontSize: 11, fontWeight: 600, color: "var(--tx2)", display: "block", marginBottom: 6 }}>
                 Log Retention Window
@@ -679,37 +679,39 @@ export default function SettingsPanel() {
 
         {showArtifacts && storageStats && (
           <div style={{ marginTop: 12, background: "var(--bg0)", border: "1px solid var(--border)", borderRadius: "var(--r)", overflow: "hidden" }}>
-            <div style={{ maxHeight: 180, overflowY: "auto" }}>
-              {storageStats.temp_artifacts.map((art) => (
-                <div
-                  key={art.id}
-                  className="mono"
-                  style={{
-                    padding: "7px 12px",
-                    borderBottom: "1px solid var(--border-dim)",
-                    display: "grid",
-                    gridTemplateColumns: "1.8fr 1fr 90px 100px 80px",
-                    alignItems: "center",
-                    fontSize: 11,
-                    color: "var(--tx1)",
-                  }}
-                >
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--tx0)" }} title={art.path}>
-                    {art.path}
-                  </span>
-                  <span style={{ color: "var(--tx2)" }}>{art.category.replace("_", " ")}</span>
-                  <span>{formatBytes(art.size_bytes)}</span>
-                  <span style={{ color: "var(--tx2)" }}>{formatTimeAgo(art.created_ts)}</span>
-                  <span style={{ color: art.stale ? "var(--redl)" : "var(--teall)", fontWeight: 600 }}>
-                    {art.stale ? "STALE" : "ACTIVE"}
-                  </span>
-                </div>
-              ))}
-              {storageStats.temp_artifacts.length === 0 && (
-                <div style={{ padding: 14, textAlign: "center", fontSize: 12, color: "var(--tx2)" }}>
-                  No quarantined or temporary artifacts stored.
-                </div>
-              )}
+            <div style={{ maxHeight: 180, overflowY: "auto", overflowX: "auto" }}>
+              <div style={{ minWidth: 560 }}>
+                {storageStats.temp_artifacts.map((art) => (
+                  <div
+                    key={art.id}
+                    className="mono"
+                    style={{
+                      padding: "7px 12px",
+                      borderBottom: "1px solid var(--border-dim)",
+                      display: "grid",
+                      gridTemplateColumns: "1.8fr 1fr 90px 100px 80px",
+                      alignItems: "center",
+                      fontSize: 11,
+                      color: "var(--tx1)",
+                    }}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--tx0)" }} title={art.path}>
+                      {art.path}
+                    </span>
+                    <span style={{ color: "var(--tx2)" }}>{art.category.replace("_", " ")}</span>
+                    <span>{formatBytes(art.size_bytes)}</span>
+                    <span style={{ color: "var(--tx2)" }}>{formatTimeAgo(art.created_ts)}</span>
+                    <span style={{ color: art.stale ? "var(--redl)" : "var(--teall)", fontWeight: 600 }}>
+                      {art.stale ? "STALE" : "ACTIVE"}
+                    </span>
+                  </div>
+                ))}
+                {storageStats.temp_artifacts.length === 0 && (
+                  <div style={{ padding: 14, textAlign: "center", fontSize: 12, color: "var(--tx2)" }}>
+                    No quarantined or temporary artifacts stored.
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}

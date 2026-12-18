@@ -6,6 +6,10 @@ use active_defense::ResponseEngine;
 use journal::Journal;
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSettings {
     pub process_inspection_enabled: bool,
@@ -14,6 +18,8 @@ pub struct SystemSettings {
     pub tamper_proof_audit: bool,
     pub auto_update_enabled: bool,
     pub realtime_av_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_remediation_enabled: bool,
 }
 
 impl Default for SystemSettings {
@@ -25,6 +31,7 @@ impl Default for SystemSettings {
             tamper_proof_audit: true,
             auto_update_enabled: true,
             realtime_av_enabled: true,
+            auto_remediation_enabled: true,
         }
     }
 }

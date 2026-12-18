@@ -40,7 +40,7 @@ fn quarantine_dir() -> PathBuf {
     }
 }
 
-pub async fn quarantine_process(pid: u32, name: String) -> Result<ActionResult, ResponseError> {
+pub async fn quarantine_process(pid: u32, name: String, exe_path: Option<String>) -> Result<ActionResult, ResponseError> {
     std::fs::create_dir_all(quarantine_dir()).map_err(|e| ResponseError::ExecutionFailed(e.to_string()))?;
     {
         let q = QUARANTINED.lock().unwrap();
@@ -53,6 +53,7 @@ pub async fn quarantine_process(pid: u32, name: String) -> Result<ActionResult, 
 
     #[cfg(target_os = "linux")]
     {
+        let _ = &exe_path;
         // 1) Best-effort: freeze the process via freezer cgroup (if available)
         let freezer_paths = [
             format!("/sys/fs/cgroup/freezer/aegis-q-{}", pid),
@@ -90,18 +91,34 @@ pub async fn quarantine_process(pid: u32, name: String) -> Result<ActionResult, 
 
     #[cfg(windows)]
     {
-        let rule_name = format!("Aegis-Quarantine-{}", pid);
-        let _ = Command::new("netsh")
-            .args(["advfirewall", "firewall", "add", "rule", &format!("name={}", rule_name), "dir=out", "action=block"])
-            .output().await;
-        let _ = Command::new("netsh")
-            .args(["advfirewall", "firewall", "add", "rule", &format!("name={}-in", rule_name), "dir=in", "action=block"])
-            .output().await;
-        isolation_notes.push("Windows firewall block (in+out)".to_string());
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let valid_exe = exe_path
+            .as_deref()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file());
+        if let Some(exe) = valid_exe {
+            let rule_name = format!("Aegis-Quarantine-{}", pid);
+            let prog_arg = format!("program={}", exe);
+            let out_res = Command::new("netsh")
+                .args(["advfirewall", "firewall", "add", "rule", &format!("name={}", rule_name), "dir=out", "action=block", &prog_arg])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output().await;
+            let in_res = Command::new("netsh")
+                .args(["advfirewall", "firewall", "add", "rule", &format!("name={}-in", rule_name), "dir=in", "action=block", &prog_arg])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output().await;
+            if out_res.map(|o| o.status.success()).unwrap_or(false) || in_res.map(|o| o.status.success()).unwrap_or(false) {
+                isolation_notes.push(format!("Windows firewall block scoped to {}", exe));
+            }
+        } else {
+            isolation_notes.push("marker-only (executable path unavailable for scoped firewall rule)".to_string());
+        }
     }
 
     #[cfg(all(unix, not(target_os = "linux")))]
     {
+        let _ = &exe_path;
         if let Ok(o) = Command::new("kill")
             .args(["-STOP", &pid.to_string()])
             .output()
@@ -147,12 +164,16 @@ pub async fn lift_quarantine(pid: u32) -> Result<ActionResult, ResponseError> {
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let rule_name = format!("Aegis-Quarantine-{}", pid);
         let _ = Command::new("netsh")
             .args(["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule_name)])
+            .creation_flags(CREATE_NO_WINDOW)
             .output().await;
         let _ = Command::new("netsh")
             .args(["advfirewall", "firewall", "delete", "rule", &format!("name={}-in", rule_name)])
+            .creation_flags(CREATE_NO_WINDOW)
             .output().await;
     }
 

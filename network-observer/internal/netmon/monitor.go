@@ -183,6 +183,7 @@ func (m *Monitor) poll() {
 	txBytes, rxBytes := readProcNetDevTotals()
 
 	if m.inspector != nil {
+		m.inspector.RecordHostBytes(txBytes, rxBytes)
 		flows := make([]inspector.FlowSample, 0, len(current))
 		for _, conn := range current {
 			flows = append(flows, inspector.FlowSample{
@@ -195,8 +196,6 @@ func (m *Monitor) poll() {
 				PID:        conn.PID,
 				Process:    conn.Process,
 				UID:        conn.UID,
-				BytesTX:    txBytes,
-				BytesRX:    rxBytes,
 			})
 		}
 		findings := m.inspector.InspectSnapshot(flows, readProcNetArp())
@@ -316,7 +315,11 @@ func (m *Monitor) snapshotLinux() (map[uint64]ProcessConn, error) {
 		if err != nil { continue }
 		p := "tcp"
 		if strings.HasPrefix(proto, "udp") { p = "udp" }
-		for _, c := range conns { c.Protocol = p; inodes[c.Inode] = c }
+		for _, c := range conns {
+			if c.Inode == 0 { continue }
+			c.Protocol = p
+			inodes[c.Inode] = c
+		}
 	}
 	result := make(map[uint64]ProcessConn, len(inodes))
 	entries, _ := os.ReadDir("/proc")

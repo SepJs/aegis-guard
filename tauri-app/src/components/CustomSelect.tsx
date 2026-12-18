@@ -33,6 +33,7 @@ export default function CustomSelect<T extends string | number>({
   disabled = false,
 }: CustomSelectProps<T>) {
   const [open, setOpen] = useState(false);
+  const [openUp, setOpenUp] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(-1);
   const wrapRef = useRef<HTMLDivElement>(null);
   const generatedId = useId();
@@ -60,11 +61,21 @@ export default function CustomSelect<T extends string | number>({
     };
   }, [open]);
 
+  const computePlacement = () => {
+    const el = wrapRef.current;
+    if (!el || typeof window === "undefined") return;
+    const rect = el.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    setOpenUp(spaceBelow < 265 && spaceAbove > spaceBelow);
+  };
+
   const handleToggle = () => {
     if (disabled) return;
     setOpen((prev) => {
       const next = !prev;
       if (next) {
+        computePlacement();
         const curIdx = options.findIndex((o) => o.value === value);
         setHighlightIdx(curIdx >= 0 ? curIdx : 0);
       }
@@ -77,6 +88,7 @@ export default function CustomSelect<T extends string | number>({
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!open) {
+        computePlacement();
         setOpen(true);
         const curIdx = options.findIndex((o) => o.value === value);
         setHighlightIdx(curIdx >= 0 ? curIdx : 0);
@@ -131,7 +143,7 @@ export default function CustomSelect<T extends string | number>({
         <div
           id={listboxId}
           role="listbox"
-          className={`cselect-menu ${align === "right" ? "cselect-menu--right" : ""}`}
+          className={`cselect-menu ${align === "right" ? "cselect-menu--right" : ""} ${openUp ? "cselect-menu--up" : ""}`}
         >
           {options.map((opt, idx) => {
             const isSelected = opt.value === value;

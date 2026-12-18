@@ -26,6 +26,30 @@ fn je(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
+}
+
+fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let cap = (meta.len().min(max_bytes)) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
 // ── Journal commands ──────────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -154,11 +178,14 @@ pub fn set_auto_update(enabled: bool, state: State<'_, Arc<AppState>>) -> Res<bo
 
 #[tauri::command]
 pub fn apply_update() -> Res<serde_json::Value> {
+    let matcher = threat_intel::ThreatMatcher::new().map_err(je)?;
+    let count = matcher.reload().map_err(je)?;
     Ok(serde_json::json!({
         "status": "applied",
         "app_version": env!("CARGO_PKG_VERSION"),
         "engine_version": "4.6.0",
-        "message": "Engine signatures and threat intel rulesets refreshed to v4.6.0."
+        "reloaded_indicators": count,
+        "message": format!("Engine signatures and threat intel rulesets refreshed ({} indicators active).", count)
     }))
 }
 
@@ -179,6 +206,7 @@ pub async fn execute_action(
     challenge: String,
     note: String,
     state: State<'_, Arc<AppState>>,
+    app: AppHandle,
 ) -> Res<ActionResult> {
     let expected = format!("CONFIRM-{}-{}", action.to_uppercase(), pid);
     if challenge.trim() != expected {
@@ -195,6 +223,7 @@ pub async fn execute_action(
         "whitelist" => ActionKind::Whitelist,
         other => return Err(format!("Unknown action: {}", other)),
     };
+    let inc_id = incident_id.clone();
     let req = ActionRequest {
         pid,
         process_name,
@@ -204,11 +233,18 @@ pub async fn execute_action(
         challenge: challenge.clone(),
         note,
     };
-    state
+    let res = state
         .response_engine
         .execute(req)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(ref id) = inc_id {
+        if let Ok(j) = state.journal.lock() {
+            let _ = j.resolve_incident(id);
+        }
+        let _ = app.emit("incident-resolved", &serde_json::json!({ "id": id }));
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -272,6 +308,106 @@ pub fn check_ioc_manual(value: String, context: String) -> Res<Option<IocMatch>>
 }
 
 #[tauri::command]
+pub fn list_threat_intel() -> Res<Vec<threat_intel::models::ThreatEntry>> {
+    let matcher = threat_intel::ThreatMatcher::new().map_err(je)?;
+    Ok(matcher.list_entries())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn add_custom_ioc(
+    ioc: String,
+    kind: String,
+    threat_type: Option<String>,
+    confidence: Option<u8>,
+    state: State<'_, Arc<AppState>>,
+) -> Res<threat_intel::models::ThreatEntry> {
+    let raw = ioc.trim().to_lowercase();
+    let kind_l = kind.trim().to_lowercase();
+    if raw.is_empty() {
+        return Err("Indicator value cannot be empty.".into());
+    }
+    let parsed_kind = match kind_l.as_str() {
+        "ip" => {
+            if raw.parse::<std::net::IpAddr>().is_err() {
+                return Err(format!("Invalid IP address: '{}'", raw));
+            }
+            threat_intel::models::IocKind::Ip
+        }
+        "cidr" => {
+            let parts: Vec<&str> = raw.split('/').collect();
+            let valid_cidr = parts.len() == 2
+                && parts[0].parse::<std::net::Ipv4Addr>().is_ok()
+                && parts[1].parse::<u8>().map(|p| p <= 32).unwrap_or(false);
+            if !valid_cidr {
+                return Err(format!("Invalid IPv4 CIDR subnet (expected e.g. 198.51.100.0/24): '{}'", raw));
+            }
+            threat_intel::models::IocKind::Cidr
+        }
+        "domain" => {
+            let valid_domain = raw.contains('.')
+                && !raw.starts_with('.')
+                && !raw.ends_with('.')
+                && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+            if !valid_domain {
+                return Err(format!("Invalid domain indicator: '{}'", raw));
+            }
+            threat_intel::models::IocKind::Domain
+        }
+        "sha256" => {
+            if raw.len() != 64 || !raw.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err("Invalid SHA-256 hex digest (expected 64 hex characters).".into());
+            }
+            threat_intel::models::IocKind::Sha256
+        }
+        "md5" => {
+            if raw.len() != 32 || !raw.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err("Invalid MD5 hex digest (expected 32 hex characters).".into());
+            }
+            threat_intel::models::IocKind::Md5
+        }
+        other => return Err(format!("Unsupported IOC kind: '{}'", other)),
+    };
+    let threat_label = threat_type
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "custom_ioc".into());
+    let entry = threat_intel::models::ThreatEntry {
+        ioc: raw.clone(),
+        kind: parsed_kind,
+        feed: "custom_local".into(),
+        threat_type: threat_label.clone(),
+        confidence: confidence.unwrap_or(90).clamp(10, 100),
+        added_ts: chrono::Utc::now().timestamp_millis(),
+    };
+    let matcher = threat_intel::ThreatMatcher::new().map_err(je)?;
+    let saved = matcher.add_custom_entry(entry).map_err(je)?;
+    let _ = state.response_engine.audit_log().append(
+        std::process::id(),
+        "ADD_CUSTOM_IOC",
+        &raw,
+        &format!("Added custom {} threat indicator ({})", kind_l.to_uppercase(), threat_label),
+        "SUCCESS",
+    );
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn remove_custom_ioc(ioc: String, state: State<'_, Arc<AppState>>) -> Res<bool> {
+    let matcher = threat_intel::ThreatMatcher::new().map_err(je)?;
+    let removed = matcher.remove_custom_entry(&ioc).map_err(je)?;
+    if removed {
+        let _ = state.response_engine.audit_log().append(
+            std::process::id(),
+            "REMOVE_CUSTOM_IOC",
+            &ioc,
+            "Removed custom threat intelligence indicator",
+            "SUCCESS",
+        );
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
 pub fn list_canaries() -> Res<Vec<CanaryToken>> {
     deception::canary::CanaryManager::new()
         .map(|m| m.list())
@@ -282,6 +418,12 @@ pub fn list_canaries() -> Res<Vec<CanaryToken>> {
 pub fn create_canary(file_path: String, description: String) -> Res<CanaryToken> {
     let mgr = deception::canary::CanaryManager::new().map_err(je)?;
     mgr.create_canary(&file_path, &description).map_err(je)
+}
+
+#[tauri::command]
+pub fn rearm_canary(id: String) -> Res<CanaryToken> {
+    let mgr = deception::canary::CanaryManager::new().map_err(je)?;
+    mgr.rearm(&id).map_err(je)
 }
 
 #[tauri::command]
@@ -1160,8 +1302,133 @@ pub struct NetConnItem {
     pub threat_reason: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+fn build_linux_socket_inode_map() -> HashMap<String, (u32, String)> {
+    let mut map = HashMap::new();
+    let Ok(proc_dir) = std::fs::read_dir("/proc") else {
+        return map;
+    };
+    for entry in proc_dir.flatten() {
+        let fname = entry.file_name();
+        let Ok(pid) = fname.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let proc_path = entry.path();
+        let comm = std::fs::read_to_string(proc_path.join("comm"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| format!("pid-{}", pid));
+        let Ok(fds) = std::fs::read_dir(proc_path.join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = std::fs::read_link(fd.path()) {
+                let ts = target.to_string_lossy();
+                if let Some(rest) = ts.strip_prefix("socket:[") {
+                    if let Some(inode) = rest.strip_suffix(']') {
+                        map.insert(inode.to_string(), (pid, comm.clone()));
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn classify_network_endpoint(
+    remote_ip: &str,
+    remote_port: u16,
+    proc_name: &str,
+    state: &str,
+    blocked: &HashSet<String>,
+    matcher: Option<&threat_intel::ThreatMatcher>,
+) -> (String, Option<String>, Option<String>) {
+    if blocked.contains(remote_ip) {
+        return (
+            "c2_blocked".into(),
+            Some("USER_BLOCKLIST".into()),
+            Some(format!("Remote IP {} is null-routed on host blocklist", remote_ip)),
+        );
+    }
+    let is_loop_or_unspec = matches!(
+        remote_ip,
+        "0.0.0.0" | "::" | "*" | "127.0.0.1" | "::1" | ""
+    );
+    if is_loop_or_unspec {
+        return ("safe".into(), None, None);
+    }
+
+    if let Some(m) = matcher {
+        if let Some(hit) = m.check_ip(remote_ip, "socket-monitor") {
+            return (
+                "c2_detected".into(),
+                Some("THREAT_INTEL_IOC".into()),
+                Some(format!("Matched {} IOC ({})", hit.threat_type, hit.feed)),
+            );
+        }
+    }
+
+    let proc_l = proc_name.to_lowercase();
+    if matches!(
+        remote_port,
+        4444 | 4445 | 1337 | 31337 | 6666 | 6667 | 9001 | 8888 | 5555
+    ) {
+        return (
+            "c2_detected".into(),
+            Some("C2_NONSTANDARD_PORT".into()),
+            Some(format!("Suspicious remote C2/RAT port {}", remote_port)),
+        );
+    }
+
+    if (remote_ip == "169.254.169.254" || remote_ip == "100.100.100.200")
+        && !matches!(
+            proc_l.as_str(),
+            "cloud-init" | "systemd-networkd" | "networkmanager"
+        )
+    {
+        return (
+            "c2_detected".into(),
+            Some("SSRF_METADATA".into()),
+            Some(format!(
+                "Process '{}' accessed cloud metadata endpoint {}",
+                proc_name, remote_ip
+            )),
+        );
+    }
+
+    if state == "ESTABLISHED"
+        && matches!(remote_port, 445 | 3389 | 5985 | 5986 | 135)
+        && !matches!(
+            proc_l.as_str(),
+            "remmina" | "xfreerdp" | "rdesktop" | "mstsc.exe" | "smbclient" | "mount.cifs" | "gvfsd-smb"
+        )
+    {
+        return (
+            "suspicious".into(),
+            Some("LATERAL_MOVEMENT".into()),
+            Some(format!(
+                "Outbound lateral/remote-admin port {} from '{}'",
+                remote_port, proc_name
+            )),
+        );
+    }
+
+    if state == "ESTABLISHED" && matches!(remote_port, 21 | 23) {
+        return (
+            "suspicious".into(),
+            Some("CLEARTEXT_PROTOCOL".into()),
+            Some(format!(
+                "Unencrypted legacy protocol on port {} (FTP/Telnet)",
+                remote_port
+            )),
+        );
+    }
+
+    ("safe".into(), None, None)
+}
+
 pub fn collect_connections(blocked: &HashSet<String>) -> Vec<NetConnItem> {
     let mut list = Vec::new();
+    let matcher = threat_intel::ThreatMatcher::new().ok();
 
     #[cfg(windows)]
     {
@@ -1213,14 +1480,14 @@ pub fn collect_connections(blocked: &HashSet<String>) -> Vec<NetConnItem> {
                         && remote_ip != "::"
                     {
                         let is_blocked = blocked.contains(&remote_ip);
-                        let is_c2 = matches!(remote_port, 4444 | 6666 | 1337 | 31337);
-                        let threat = if is_blocked {
-                            "c2_blocked"
-                        } else if is_c2 {
-                            "c2_detected"
-                        } else {
-                            "safe"
-                        };
+                        let (threat, threat_flag, threat_reason) = classify_network_endpoint(
+                            &remote_ip,
+                            remote_port,
+                            &proc_name,
+                            &state,
+                            blocked,
+                            matcher.as_ref(),
+                        );
                         list.push(NetConnItem {
                             id: format!("net-{}-{}-{}", proto, pid, remote_port),
                             pid,
@@ -1243,17 +1510,9 @@ pub fn collect_connections(blocked: &HashSet<String>) -> Vec<NetConnItem> {
                             bytes_tx: 0,
                             bytes_rx: 0,
                             is_blocked,
-                            threat: threat.into(),
-                            threat_flag: if is_c2 {
-                                Some("C2_NONSTANDARD_PORT".into())
-                            } else {
-                                None
-                            },
-                            threat_reason: if is_c2 {
-                                Some(format!("Suspicious remote port {}", remote_port))
-                            } else {
-                                None
-                            },
+                            threat,
+                            threat_flag,
+                            threat_reason,
                         });
                     }
                 }
@@ -1262,69 +1521,64 @@ pub fn collect_connections(blocked: &HashSet<String>) -> Vec<NetConnItem> {
     }
 
     #[cfg(target_os = "linux")]
-    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            for line in content.lines().skip(1).take(100) {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 10 {
-                    let (local_ip, local_port) = parse_proc_net_ip(parts[1]);
-                    let (remote_ip, remote_port) = parse_proc_net_ip(parts[2]);
-                    let inode = parts[9];
-                    let state = match parts[3] {
-                        "01" => "ESTABLISHED",
-                        "02" => "SYN_SENT",
-                        "03" => "SYN_RECV",
-                        "0A" => "LISTEN",
-                        "06" => "TIME_WAIT",
-                        _ => "ACTIVE",
-                    };
-                    let is_blocked = blocked.contains(&remote_ip);
-                    let is_c2 = matches!(remote_port, 4444 | 6666 | 1337 | 31337)
-                        && remote_ip != "0.0.0.0"
-                        && remote_ip != "::"
-                        && remote_ip != "127.0.0.1"
-                        && remote_ip != "::1";
-                    let threat = if is_blocked {
-                        "c2_blocked"
-                    } else if is_c2 {
-                        "c2_detected"
-                    } else {
-                        "safe"
-                    };
-                    list.push(NetConnItem {
-                        id: format!("net-tcp-{}-{}-{}", inode, local_port, remote_port),
-                        pid: 0,
-                        process: "kernel".into(),
-                        process_name: "kernel".into(),
-                        protocol: "tcp".into(),
-                        proto: "tcp".into(),
-                        local_ip: local_ip.clone(),
-                        local_addr: local_ip,
-                        local_port,
-                        remote_ip: remote_ip.clone(),
-                        remote_addr: remote_ip,
-                        remote_port,
-                        state: state.into(),
-                        direction: if state == "LISTEN" {
-                            "inbound".into()
-                        } else {
-                            "outbound".into()
-                        },
-                        bytes_tx: 0,
-                        bytes_rx: 0,
-                        is_blocked,
-                        threat: threat.into(),
-                        threat_flag: if is_c2 {
-                            Some("C2_NONSTANDARD_PORT".into())
-                        } else {
-                            None
-                        },
-                        threat_reason: if is_c2 {
-                            Some(format!("Suspicious remote port {}", remote_port))
-                        } else {
-                            None
-                        },
-                    });
+    {
+        let inode_map = build_linux_socket_inode_map();
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                for line in content.lines().skip(1).take(120) {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 10 {
+                        let (local_ip, local_port) = parse_proc_net_ip(parts[1]);
+                        let (remote_ip, remote_port) = parse_proc_net_ip(parts[2]);
+                        let inode = parts[9];
+                        let state = match parts[3] {
+                            "01" => "ESTABLISHED",
+                            "02" => "SYN_SENT",
+                            "03" => "SYN_RECV",
+                            "0A" => "LISTEN",
+                            "06" => "TIME_WAIT",
+                            _ => "ACTIVE",
+                        };
+                        let (pid, proc_name) = inode_map
+                            .get(inode)
+                            .cloned()
+                            .unwrap_or_else(|| (0, "kernel".into()));
+                        let is_blocked = blocked.contains(&remote_ip);
+                        let (threat, threat_flag, threat_reason) = classify_network_endpoint(
+                            &remote_ip,
+                            remote_port,
+                            &proc_name,
+                            state,
+                            blocked,
+                            matcher.as_ref(),
+                        );
+                        list.push(NetConnItem {
+                            id: format!("net-tcp-{}-{}-{}", inode, local_port, remote_port),
+                            pid,
+                            process: proc_name.clone(),
+                            process_name: proc_name,
+                            protocol: "tcp".into(),
+                            proto: "tcp".into(),
+                            local_ip: local_ip.clone(),
+                            local_addr: local_ip,
+                            local_port,
+                            remote_ip: remote_ip.clone(),
+                            remote_addr: remote_ip,
+                            remote_port,
+                            state: state.into(),
+                            direction: if state == "LISTEN" {
+                                "inbound".into()
+                            } else {
+                                "outbound".into()
+                            },
+                            bytes_tx: 0,
+                            bytes_rx: 0,
+                            is_blocked,
+                            threat,
+                            threat_flag,
+                            threat_reason,
+                        });
+                    }
                 }
             }
         }
@@ -1349,8 +1603,14 @@ pub fn collect_connections(blocked: &HashSet<String>) -> Vec<NetConnItem> {
                 let (local_ip, local_port) = parse_hp_generic(local_s);
                 let (remote_ip, remote_port) = parse_hp_generic(remote_s);
                 let is_blocked = blocked.contains(&remote_ip);
-                let is_c2 = matches!(remote_port, 4444 | 6666 | 1337 | 31337);
-                let threat = if is_blocked { "c2_blocked" } else if is_c2 { "c2_detected" } else { "safe" };
+                let (threat, threat_flag, threat_reason) = classify_network_endpoint(
+                    &remote_ip,
+                    remote_port,
+                    &proc_name,
+                    "ESTABLISHED",
+                    blocked,
+                    matcher.as_ref(),
+                );
                 list.push(NetConnItem {
                     id: format!("net-{}-{}-{}", proto, pid, remote_port),
                     pid,
@@ -1369,9 +1629,9 @@ pub fn collect_connections(blocked: &HashSet<String>) -> Vec<NetConnItem> {
                     bytes_tx: 0,
                     bytes_rx: 0,
                     is_blocked,
-                    threat: threat.into(),
-                    threat_flag: if is_c2 { Some("C2_NONSTANDARD_PORT".into()) } else { None },
-                    threat_reason: if is_c2 { Some(format!("Suspicious remote port {}", remote_port)) } else { None },
+                    threat,
+                    threat_flag,
+                    threat_reason,
                 });
             }
         }
@@ -1668,16 +1928,29 @@ pub fn build_packet_inspection_snapshot(
     }
 
     let syn_recv = conns.iter().filter(|c| c.state == "SYN_RECV").count();
-    let findings: Vec<serde_json::Value> = conns
+    let retrans_pct = if tcp_out_segs > 0 {
+        ((tcp_retrans as f64 / tcp_out_segs as f64) * 10000.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let mut findings: Vec<serde_json::Value> = conns
         .iter()
         .filter(|c| c.threat != "safe")
         .take(25)
         .map(|c| {
+            let flag = c.threat_flag.clone().unwrap_or_else(|| "NET-001".into());
+            let (cat, sev) = match flag.as_str() {
+                "SSRF_METADATA" => ("SSRF_METADATA", "high"),
+                "LATERAL_MOVEMENT" => ("LATERAL_MOVEMENT", "high"),
+                "CLEARTEXT_PROTOCOL" => ("CLEARTEXT_PROTOCOL", "medium"),
+                "THREAT_INTEL_IOC" => ("THREAT_INTEL_IOC", "critical"),
+                _ => ("C2_SOCKET", "high"),
+            };
             serde_json::json!({
                 "id": c.id,
-                "category": "C2_SOCKET",
-                "severity": "high",
-                "rule": c.threat_flag.clone().unwrap_or_else(|| "NET-001".into()),
+                "category": cat,
+                "severity": sev,
+                "rule": flag,
                 "pid": c.pid,
                 "process": c.process,
                 "protocol": c.protocol.to_uppercase(),
@@ -1691,6 +1964,25 @@ pub fn build_packet_inspection_snapshot(
             })
         })
         .collect();
+
+    if tcp_out_segs > 250 && retrans_pct >= 8.0 {
+        findings.push(serde_json::json!({
+            "id": format!("pkt-retx-{}", chrono::Utc::now().timestamp_millis()),
+            "category": "HIGH_RETRANS_ANOMALY",
+            "severity": "medium",
+            "rule": "PKT-TCP-002",
+            "pid": 0,
+            "process": "kernel-tcp-stack",
+            "protocol": "TCP",
+            "src_endpoint": "local:tcp",
+            "dst_endpoint": "network",
+            "state": "ACTIVE",
+            "summary": format!("Elevated TCP retransmission rate {:.2}% ({}/{})", retrans_pct, tcp_retrans, tcp_out_segs),
+            "signature_hit": "L4_TCP_RETRANS_SPIKE",
+            "action_taken": "MONITORED",
+            "ts_ms": chrono::Utc::now().timestamp_millis(),
+        }));
+    }
 
     let source = if go_connected {
         "Go Packet Inspector (127.0.0.1:50053) + Kernel SNMP"
@@ -1987,10 +2279,15 @@ pub async fn terminate_network_connection(_id: String, pid: Option<u32>) -> Res<
     if let Some(p) = pid {
         if p > 100 && p != std::process::id() {
             #[cfg(windows)]
-            let _ = tokio::process::Command::new("taskkill")
-                .args(["/PID", &p.to_string(), "/F"])
-                .output()
-                .await;
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = tokio::process::Command::new("taskkill")
+                    .args(["/PID", &p.to_string(), "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .await;
+            }
             #[cfg(unix)]
             let _ = tokio::process::Command::new("kill")
                 .args(["-TERM", &p.to_string()])
@@ -2021,6 +2318,19 @@ pub fn list_telemetry() -> Res<Vec<serde_json::Value>> {
     })])
 }
 
+fn is_loopback_or_trusted_registry_cmd(lower: &str, dest: &str) -> bool {
+    let trusted_registries = [
+        "registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "github.com",
+        "raw.githubusercontent.com", "crates.io", "nodejs.org", "rust-lang.org",
+        "proxy.golang.org", "archive.ubuntu.com", "deb.debian.org",
+    ];
+    if trusted_registries.iter().any(|r| lower.contains(r) || dest.contains(r)) {
+        return true;
+    }
+    let has_loop = lower.contains("127.0.0.1") || lower.contains("localhost") || lower.contains("::1");
+    has_loop && (dest.is_empty() || dest == "127.0.0.1" || dest == "localhost" || dest == "::1")
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn evaluate_command(
     command: Option<String>,
@@ -2039,37 +2349,59 @@ pub fn evaluate_command(
     let mut rules = Vec::new();
     let mut tactics = Vec::new();
 
-    if lower.contains("base64") || lower.contains("encodedcommand") || lower.contains("-enc ") {
+    if lower.contains("base64 -d") || lower.contains("base64 --decode") || lower.contains("frombase64string") || lower.contains("encodedcommand") || lower.contains("-enc ") {
         risk += 45.0;
         rules.push("ARG-001: Encoded/Base64 Command Execution");
         tactics.push("Defense Evasion (T1027)");
     }
-    if lower.contains("downloadstring") || lower.contains("curl ") || lower.contains("wget ") || lower.contains("iwr ") {
-        risk += 30.0;
-        rules.push("ARG-002: Remote Ingress Tool Download");
+    let has_dl = lower.contains("downloadstring") || lower.contains("curl ") || lower.contains("wget ") || lower.contains("iwr ") || lower.contains("invoke-webrequest");
+    if has_dl && !is_loopback_or_trusted_registry_cmd(&lower, &dest) {
+        let piped = lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh") || lower.contains("|bash") || lower.contains("| pwsh") || lower.contains("| powershell");
+        risk += if piped { 55.0 } else { 30.0 };
+        rules.push(if piped { "ARG-002: Remote Script Cradle Piped to Shell" } else { "ARG-002: Remote Ingress Tool Download" });
         tactics.push("Ingress Tool Transfer (T1105)");
     }
-    if lower.contains("mimikatz") || lower.contains("procdump") || lower.contains("lsass") {
-        risk += 60.0;
+    if lower.contains("mimikatz") || lower.contains("procdump") || lower.contains("lsass") || lower.contains("sekurlsa") || lower.contains("/etc/shadow") || lower.contains("lazagne") {
+        risk += 65.0;
         rules.push("ARG-003: Credential Access Tooling");
         tactics.push("Credential Access (T1003)");
+    }
+    if lower.contains("vssadmin delete shadows") || lower.contains("wbadmin delete catalog") || (lower.contains("bcdedit") && lower.contains("recoveryenabled no")) {
+        risk += 85.0;
+        rules.push("PAR-015: Ransomware Shadow/Recovery Deletion");
+        tactics.push("Inhibit System Recovery (T1490)");
+    }
+    if lower.contains("certutil -urlcache") || lower.contains("mshta http") || lower.contains("regsvr32 /i:http") || lower.contains("rundll32") {
+        risk += 55.0;
+        rules.push("LOLBIN-001: Signed Binary Proxy Execution");
+        tactics.push("System Binary Proxy Execution (T1218)");
+    }
+    if lower.contains("notify_on_release") || lower.contains("nsenter --target 1") || lower.contains("ld_preload=/dev/shm") || lower.contains("dyld_insert_libraries") {
+        risk += 75.0;
+        rules.push("PAR-013: Container Escape or Dynamic Linker Hijack");
+        tactics.push("Privilege Escalation (T1611 / T1574)");
     }
     if lower.contains("nc -e") || lower.contains("mkfifo") || lower.contains("/dev/tcp/") {
         risk += 65.0;
         rules.push("NET-002: Reverse Shell Spawn");
         tactics.push("Command and Control (T1059)");
     }
-    if (parent_n.contains("winword") || parent_n.contains("excel") || parent_n.contains("nginx"))
-        && (proc_n.contains("sh") || proc_n.contains("powershell") || proc_n.contains("cmd"))
-    {
-        risk += 35.0;
-        rules.push("PAR-001: Suspicious Interpreter Spawn");
+    let is_office_parent = parent_n.contains("winword") || parent_n.contains("excel") || parent_n.contains("powerpnt") || parent_n.contains("soffice") || parent_n.contains("evince") || parent_n.contains("okular");
+    let is_web_parent = parent_n.contains("nginx") || parent_n.contains("apache") || parent_n.contains("httpd") || parent_n.contains("php-fpm");
+    let is_interp = matches!(proc_n.as_str(), "sh" | "bash" | "dash" | "zsh" | "powershell" | "powershell.exe" | "pwsh" | "cmd" | "cmd.exe" | "python" | "python3");
+    if is_office_parent && is_interp {
+        risk += 70.0;
+        rules.push("PAR-003: Office/Document Reader Spawned Shell");
+        tactics.push("Execution (T1204 / T1059)");
+    } else if is_web_parent && is_interp {
+        risk += 55.0;
+        rules.push("PAR-001: Web Server Spawned Command Interpreter");
         tactics.push("Execution (T1059)");
     }
-    if dest.ends_with(".onion") {
-        risk += 25.0;
-        rules.push("NET-004: Darknet Destination");
-        tactics.push("Command and Control (T1071)");
+    if dest.ends_with(".onion") || lower.contains("169.254.169.254") {
+        risk += 45.0;
+        rules.push("NET-004: Darknet or Cloud Metadata SSRF Destination");
+        tactics.push("Command and Control / Exfil (T1071)");
     }
 
     if risk > 100.0 {
@@ -2098,6 +2430,577 @@ pub fn evaluate_command(
         "verdict": verdict,
         "matched_rules": rules,
         "mitre_tactics": tactics,
+        "explanation": explanation,
+    }))
+}
+
+fn calc_string_entropy(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let mut counts = HashMap::<char, usize>::new();
+    let mut total = 0usize;
+    for ch in s.chars() {
+        *counts.entry(ch).or_insert(0) += 1;
+        total += 1;
+    }
+    let n = total as f64;
+    let h: f64 = counts.values().fold(0.0, |acc, &c| {
+        let p = c as f64 / n;
+        acc - p * p.log2()
+    });
+    (h * 1000.0).round() / 1000.0
+}
+
+fn normalize_homoglyphs(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.to_lowercase().chars() {
+        let rep = match ch {
+            '0' => 'o',
+            '1' => 'l',
+            '3' => 'e',
+            '5' => 's',
+            '@' => 'a',
+            '$' => 's',
+            '\u{0430}' | '\u{03b1}' => 'a',
+            '\u{0435}' | '\u{03b5}' => 'e',
+            '\u{0456}' => 'i',
+            '\u{043e}' | '\u{03bf}' => 'o',
+            '\u{0440}' | '\u{03c1}' => 'p',
+            '\u{0441}' => 'c',
+            '\u{0445}' => 'x',
+            '\u{0443}' => 'y',
+            _ => ch,
+        };
+        out.push(rep);
+    }
+    out.replace("rn", "m").replace("vv", "w")
+}
+
+fn levenshtein_dist(a: &str, b: &str) -> usize {
+    let va: Vec<char> = a.chars().collect();
+    let vb: Vec<char> = b.chars().collect();
+    let mut dp = vec![vec![0usize; vb.len() + 1]; va.len() + 1];
+    for (i, row) in dp.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, val) in dp[0].iter_mut().enumerate() {
+        *val = j;
+    }
+    for i in 1..=va.len() {
+        for j in 1..=vb.len() {
+            let cost = if va[i - 1] == vb[j - 1] { 0 } else { 1 };
+            dp[i][j] = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+        }
+    }
+    dp[va.len()][vb.len()]
+}
+
+#[tauri::command]
+pub fn analyze_url(url: String) -> Res<serde_json::Value> {
+    let raw_input = url.clone();
+    let trimmed = url.trim();
+    let refanged = trimmed
+        .replace("hxxps://", "https://")
+        .replace("HXXPS://", "https://")
+        .replace("hxxp://", "http://")
+        .replace("HXXP://", "http://")
+        .replace("[.]", ".")
+        .replace("(.)", ".")
+        .replace("[:]", ":");
+    let lower_raw = refanged.to_lowercase();
+
+    if lower_raw.starts_with("javascript:")
+        || lower_raw.starts_with("vbscript:")
+        || lower_raw.starts_with("data:text/html")
+    {
+        let sch = lower_raw.split(':').next().unwrap_or("javascript");
+        return Ok(serde_json::json!({
+            "input": raw_input,
+            "normalized_url": refanged,
+            "scheme": sch,
+            "host": "(inline-script-uri)",
+            "port": serde_json::Value::Null,
+            "path": "",
+            "tld": "",
+            "is_valid": true,
+            "risk_score": 92,
+            "verdict": "CRITICAL",
+            "severity": "critical",
+            "category": "ScriptInjectionURI",
+            "mitre_technique": "Phishing / Drive-by Script Execution (T1189)",
+            "flags": ["DANGEROUS_URI_SCHEME"],
+            "factors": [{
+                "name": "Executable URI Scheme",
+                "impact": 92,
+                "desc": format!("Scheme '{}:' can execute arbitrary script in browsers", sch),
+            }],
+            "threat_intel_match": serde_json::Value::Null,
+            "brand_impersonation": serde_json::Value::Null,
+            "punycode_decoded": serde_json::Value::Null,
+            "entropy": calc_string_entropy(&refanged),
+            "recommendation": "Block link immediately; never open inline executable javascript/data URI schemes.",
+            "explanation": "Dangerous inline URI scheme detected targeting browser/client script execution.",
+        }));
+    }
+
+    let with_scheme = if lower_raw.contains("://") {
+        refanged.clone()
+    } else {
+        format!("https://{}", refanged)
+    };
+    let (scheme, after_scheme) = with_scheme
+        .split_once("://")
+        .map(|(s, r)| (s.to_lowercase(), r))
+        .unwrap_or(("https".into(), refanged.as_str()));
+
+    let (authority, path_q) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, "/"),
+    };
+    let (has_userinfo, host_port) = match authority.rfind('@') {
+        Some(idx) => (true, &authority[idx + 1..]),
+        None => (false, authority),
+    };
+    let (host_raw, port): (&str, Option<u16>) = if host_port.starts_with('[') {
+        if let Some(end) = host_port.find(']') {
+            let p = host_port[end + 1..].strip_prefix(':').and_then(|s| s.parse().ok());
+            (&host_port[1..end], p)
+        } else {
+            (host_port, None)
+        }
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        if let Ok(p) = p_str.parse::<u16>() {
+            (h, Some(p))
+        } else {
+            (host_port, None)
+        }
+    } else {
+        (host_port, None)
+    };
+    let host = host_raw.trim().to_lowercase();
+    if host.is_empty() || host.contains(' ') {
+        return Ok(serde_json::json!({
+            "input": raw_input,
+            "normalized_url": refanged,
+            "scheme": "",
+            "host": "",
+            "port": serde_json::Value::Null,
+            "path": "",
+            "tld": "",
+            "is_valid": false,
+            "risk_score": 0,
+            "verdict": "SAFE",
+            "severity": "informational",
+            "category": "InvalidURL",
+            "mitre_technique": "None",
+            "flags": ["INVALID_SYNTAX"],
+            "factors": [],
+            "threat_intel_match": serde_json::Value::Null,
+            "brand_impersonation": serde_json::Value::Null,
+            "punycode_decoded": serde_json::Value::Null,
+            "entropy": 0.0,
+            "recommendation": "Enter a valid URL, domain, or IP link (e.g. https://example.com/path).",
+            "explanation": "Input could not be parsed as a valid URL or hostname.",
+        }));
+    }
+
+    let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    let tld = if !is_ip && labels.len() >= 2 {
+        labels.last().copied().unwrap_or("")
+    } else {
+        ""
+    };
+    let root_domain = if labels.len() >= 2 {
+        format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1])
+    } else {
+        host.clone()
+    };
+    let host_entropy = calc_string_entropy(&host.replace('.', ""));
+
+    let mut score: i32 = 0;
+    let mut flags: Vec<String> = Vec::new();
+    let mut factors: Vec<serde_json::Value> = Vec::new();
+
+    let mut ti_hit: Option<IocMatch> = None;
+    if let Ok(matcher) = threat_intel::ThreatMatcher::new() {
+        ti_hit = matcher
+            .check_ip(&host, "url-analyzer")
+            .or_else(|| matcher.check_domain(&host, "url-analyzer"));
+        if ti_hit.is_none() && labels.len() > 2 {
+            for i in 1..labels.len() - 1 {
+                let sub = labels[i..].join(".");
+                if let Some(m) = matcher.check_domain(&sub, "url-analyzer") {
+                    ti_hit = Some(m);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(ref hit) = ti_hit {
+        score += 85;
+        flags.push("THREAT_INTEL_HIT".into());
+        factors.push(serde_json::json!({
+            "name": "Threat Intelligence Match",
+            "impact": 85,
+            "desc": format!("Matched known {} IOC '{}' in {} feed ({}% conf)", hit.threat_type, hit.ioc, hit.feed, hit.confidence),
+        }));
+    }
+
+    let is_metadata = matches!(
+        host.as_str(),
+        "169.254.169.254" | "metadata.google.internal" | "100.100.100.200" | "fd00:ec2::254"
+    );
+    if is_metadata {
+        score += 82;
+        flags.push("CLOUD_METADATA_SSRF".into());
+        factors.push(serde_json::json!({
+            "name": "Cloud Metadata SSRF Target",
+            "impact": 82,
+            "desc": format!("Targets instance metadata endpoint '{}'", host),
+        }));
+    }
+
+    if has_userinfo {
+        score += 58;
+        flags.push("USERINFO_SPOOFING".into());
+        factors.push(serde_json::json!({
+            "name": "Credential Trap (@ Spoof)",
+            "impact": 58,
+            "desc": "URL contains '@' userinfo before host to disguise destination domain",
+        }));
+    }
+
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    let is_obf_num_ip = (host.starts_with("0x") && host[2..].chars().all(|c| c.is_ascii_hexdigit()))
+        || (host.len() >= 8 && host.len() <= 12 && host.chars().all(|c| c.is_ascii_digit()));
+    if is_obf_num_ip {
+        score += 55;
+        flags.push("OBFUSCATED_IP_HOST".into());
+        factors.push(serde_json::json!({
+            "name": "Obfuscated Numeric/Hex IP",
+            "impact": 55,
+            "desc": format!("Hex/dword host '{}' evades naive URL filters", host),
+        }));
+    } else if is_ip && !is_loopback && !is_metadata {
+        score += 36;
+        flags.push("RAW_IP_HOST".into());
+        factors.push(serde_json::json!({
+            "name": "Direct IP Host",
+            "impact": 36,
+            "desc": format!("Link uses raw IP '{}' instead of verifiable domain", host),
+        }));
+    }
+
+    let has_non_ascii = host.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
+    let has_ascii = host.chars().any(|c| c.is_ascii_alphabetic());
+    let puny_decoded = if host.contains("xn--") { Some(host.clone()) } else { None };
+    if has_non_ascii && has_ascii {
+        score += 64;
+        flags.push("HOMOGRAPH_MIXED_SCRIPT".into());
+        factors.push(serde_json::json!({
+            "name": "Mixed-Script Homograph Attack",
+            "impact": 64,
+            "desc": format!("Hostname '{}' mixes Latin & non-ASCII lookalike glyphs", host),
+        }));
+    } else if host.contains("xn--") {
+        score += 50;
+        flags.push("IDN_PUNYCODE".into());
+        factors.push(serde_json::json!({
+            "name": "Punycode Internationalized Domain",
+            "impact": 50,
+            "desc": format!("Domain uses Punycode xn-- encoding '{}' (homograph risk)", host),
+        }));
+    }
+
+    let brands: &[(&str, &[&str])] = &[
+        ("paypal", &["paypal.com", "paypalobjects.com"]),
+        ("microsoft", &["microsoft.com", "live.com", "microsoftonline.com", "office.com", "azure.com", "windows.com"]),
+        ("apple", &["apple.com", "icloud.com"]),
+        ("google", &["google.com", "googleapis.com", "gstatic.com", "youtube.com", "gmail.com"]),
+        ("amazon", &["amazon.com", "aws.amazon.com", "amzn.to"]),
+        ("netflix", &["netflix.com"]),
+        ("github", &["github.com", "githubusercontent.com", "github.io"]),
+        ("metamask", &["metamask.io"]),
+        ("coinbase", &["coinbase.com"]),
+        ("binance", &["binance.com", "binance.us"]),
+        ("cloudflare", &["cloudflare.com", "pages.dev", "workers.dev"]),
+        ("dropbox", &["dropbox.com"]),
+        ("docusign", &["docusign.com", "docusign.net"]),
+        ("telegram", &["telegram.org", "t.me"]),
+        ("discord", &["discord.com", "discord.gg", "discordapp.com"]),
+    ];
+    let mut impersonated_brand: Option<String> = None;
+    let skel_host = normalize_homoglyphs(&host);
+    for (brand, official_list) in brands {
+        let is_official = official_list
+            .iter()
+            .any(|off| host == *off || host.ends_with(&format!(".{}", off)));
+        if is_official {
+            continue;
+        }
+        if skel_host.contains(brand) {
+            impersonated_brand = Some((*brand).to_string());
+            score += 48;
+            flags.push("BRAND_IMPERSONATION".into());
+            factors.push(serde_json::json!({
+                "name": "Brand Impersonation Lure",
+                "impact": 48,
+                "desc": format!("Impersonates '{}' on unofficial domain '{}'", brand, host),
+            }));
+            break;
+        }
+        let main_label = if labels.len() >= 2 { labels[labels.len() - 2] } else { host.as_str() };
+        let skel_label = normalize_homoglyphs(main_label);
+        if skel_label.len() >= 5
+            && (skel_label.len() as isize - brand.len() as isize).abs() <= 1
+            && levenshtein_dist(&skel_label, brand) == 1
+        {
+            impersonated_brand = Some((*brand).to_string());
+            score += 50;
+            flags.push("TYPOSQUAT_HOMOGLYPH".into());
+            factors.push(serde_json::json!({
+                "name": "Brand Typosquat / Homoglyph",
+                "impact": 50,
+                "desc": format!("Label '{}' mimics '{}' via lookalike characters", main_label, brand),
+            }));
+            break;
+        }
+    }
+
+    let high_risk_tlds = [
+        "zip", "mov", "tk", "ml", "ga", "cf", "gq", "top", "xyz", "click",
+        "work", "support", "cam", "loan", "country", "icu", "rest", "bar", "bad", "monster",
+    ];
+    if tld == "onion" {
+        score += 55;
+        flags.push("DARKNET_ONION".into());
+        factors.push(serde_json::json!({
+            "name": "Tor Hidden Service",
+            "impact": 55,
+            "desc": "Destination resolves over .onion darknet routing",
+        }));
+    } else if !tld.is_empty() && high_risk_tlds.contains(&tld) {
+        score += 24;
+        flags.push("HIGH_RISK_TLD".into());
+        factors.push(serde_json::json!({
+            "name": "High-Abuse Top-Level Domain",
+            "impact": 24,
+            "desc": format!("TLD '.{}' carries elevated phishing/malware abuse density", tld),
+        }));
+    }
+
+    let shorteners = [
+        "bit.ly", "tinyurl.com", "t.co", "is.gd", "rebrand.ly", "cutt.ly",
+        "shorturl.at", "rb.gy", "ow.ly", "goo.gl", "v.gd", "s.id", "tiny.cc",
+    ];
+    if shorteners.contains(&host.as_str()) || shorteners.contains(&root_domain.as_str()) {
+        score += 22;
+        flags.push("URL_SHORTENER".into());
+        factors.push(serde_json::json!({
+            "name": "Redirect Shortener",
+            "impact": 22,
+            "desc": format!("Shortener '{}' obscures true final landing destination", root_domain),
+        }));
+    }
+
+    let safe_roots = [
+        "github.com", "githubusercontent.com", "google.com", "microsoft.com", "apple.com",
+        "npmjs.org", "pypi.org", "crates.io", "mozilla.org", "wikipedia.org",
+        "cloudflare.com", "debian.org", "ubuntu.com", "archlinux.org", "nodejs.org",
+        "rust-lang.org", "go.dev", "docker.com", "kernel.org",
+    ];
+    let path_only = path_q.split(['?', '#']).next().unwrap_or("/").to_lowercase();
+    let double_exts = [
+        ".pdf.exe", ".doc.exe", ".docx.exe", ".jpg.exe", ".png.exe",
+        ".doc.scr", ".txt.sh", ".pdf.sh", ".png.elf", ".pdf.bat",
+    ];
+    let exec_exts = [
+        ".exe", ".msi", ".ps1", ".bat", ".cmd", ".vbs", ".hta", ".scr",
+        ".apk", ".sh", ".elf", ".dmg", ".pkg", ".iso", ".lnk", ".jar",
+    ];
+    let has_double_ext = double_exts.iter().any(|e| path_only.ends_with(e));
+    let has_exec_ext = exec_exts.iter().any(|e| path_only.ends_with(e));
+    if has_double_ext {
+        score += 58;
+        flags.push("DOUBLE_EXT_PAYLOAD_URL".into());
+        factors.push(serde_json::json!({
+            "name": "Double-Extension Payload Lure",
+            "impact": 58,
+            "desc": format!("Path '{}' disguises executable with decoy document extension", path_only),
+        }));
+    } else if has_exec_ext && !safe_roots.contains(&root_domain.as_str()) {
+        score += 34;
+        flags.push("EXECUTABLE_PAYLOAD_LINK".into());
+        factors.push(serde_json::json!({
+            "name": "Direct Binary/Script Download",
+            "impact": 34,
+            "desc": format!("Path serves executable/script target '{}'", path_only),
+        }));
+    }
+
+    let full_path_l = path_q.to_lowercase();
+    let has_phish_lure = [
+        "/login", "/signin", "/verify", "/wallet", "/seed",
+        "/auth", "/reset-password", "/webscr", "update-security",
+    ]
+    .iter()
+    .any(|kw| full_path_l.contains(kw));
+    if scheme == "http" && !is_loopback {
+        let imp = if has_phish_lure { 32 } else { 12 };
+        score += imp;
+        flags.push(if has_phish_lure { "CLEARTEXT_CREDENTIAL_LURE" } else { "CLEARTEXT_HTTP" }.into());
+        factors.push(serde_json::json!({
+            "name": if has_phish_lure { "Unencrypted Phishing Lure" } else { "Unencrypted HTTP Transport" },
+            "impact": imp,
+            "desc": if has_phish_lure { "Cleartext HTTP link containing login/wallet verification keywords" } else { "Traffic lacks TLS encryption" },
+        }));
+    } else if has_phish_lure && (flags.iter().any(|f| f == "HIGH_RISK_TLD" || f == "RAW_IP_HOST") || impersonated_brand.is_some()) {
+        score += 18;
+        flags.push("CREDENTIAL_HARVEST_PATH".into());
+        factors.push(serde_json::json!({
+            "name": "Credential Harvest Path",
+            "impact": 18,
+            "desc": "Suspicious domain combines authentication/wallet lure path",
+        }));
+    }
+
+    let pct_count = refanged.match_indices('%').count();
+    if pct_count >= 6 {
+        score += 20;
+        flags.push("HEAVY_PERCENT_ENCODING".into());
+        factors.push(serde_json::json!({
+            "name": "Heavy URL Encoding",
+            "impact": 20,
+            "desc": format!("Contains {} encoded sequences obscuring payload/target", pct_count),
+        }));
+    }
+    if !is_ip && labels.len() >= 5 {
+        score += 18;
+        flags.push("DEEP_SUBDOMAIN_CHAIN".into());
+        factors.push(serde_json::json!({
+            "name": "Deep Subdomain Nesting",
+            "impact": 18,
+            "desc": format!("{} domain labels often used to spoof brand hierarchy", labels.len()),
+        }));
+    }
+    if !is_ip && host_entropy >= 3.85 && !safe_roots.contains(&root_domain.as_str()) {
+        score += 24;
+        flags.push("HIGH_HOST_ENTROPY".into());
+        factors.push(serde_json::json!({
+            "name": "High Hostname Entropy (DGA)",
+            "impact": 24,
+            "desc": format!("Hostname entropy {}/5.0 suggests algorithmic/DGA domain", host_entropy),
+        }));
+    }
+    if let Some(p) = port {
+        if matches!(p, 4444 | 4445 | 1337 | 31337 | 6666 | 6667 | 8888 | 9001 | 5555) {
+            score += 40;
+            flags.push("NONSTANDARD_C2_PORT".into());
+            factors.push(serde_json::json!({
+                "name": "Non-Standard C2 Port",
+                "impact": 40,
+                "desc": format!("Connects over commonly abused C2 port :{}", p),
+            }));
+        }
+    }
+
+    if safe_roots.contains(&root_domain.as_str())
+        && scheme == "https"
+        && !has_userinfo
+        && ti_hit.is_none()
+        && !has_double_ext
+    {
+        score = (score - 20).max(0);
+        flags.push("TRUSTED_KNOWN_DOMAIN".into());
+        factors.push(serde_json::json!({
+            "name": "Verified Official Domain",
+            "impact": -20,
+            "desc": format!("Authenticated HTTPS destination under '{}'", root_domain),
+        }));
+    }
+
+    let final_score = score.clamp(0, 100);
+    let (verdict, severity) = if final_score >= 80 {
+        ("CRITICAL", "critical")
+    } else if final_score >= 60 {
+        ("MALICIOUS", "high")
+    } else if final_score >= 30 {
+        ("SUSPICIOUS", "medium")
+    } else if final_score >= 12 {
+        ("LOW_RISK", "low")
+    } else {
+        ("SAFE", "informational")
+    };
+
+    let category = if let Some(ref hit) = ti_hit {
+        format!("ThreatIntel/{}", hit.threat_type)
+    } else if is_metadata {
+        "CloudMetadataSSRF".into()
+    } else if flags.iter().any(|f| f == "HOMOGRAPH_MIXED_SCRIPT") || impersonated_brand.is_some() {
+        "CredentialPhishing".into()
+    } else if has_double_ext || has_exec_ext {
+        "MalwareDropperURL".into()
+    } else if final_score >= 30 {
+        "SuspiciousLink".into()
+    } else {
+        "CleanDestination".into()
+    };
+
+    let mitre_technique = if impersonated_brand.is_some() || flags.iter().any(|f| f == "HOMOGRAPH_MIXED_SCRIPT") {
+        "Phishing: Spearphishing Link (T1566.002)"
+    } else if has_exec_ext || has_double_ext {
+        "Ingress Tool Transfer (T1105)"
+    } else if is_metadata {
+        "Steal Application Access Token (T1528)"
+    } else {
+        "Application Layer Protocol (T1071.001)"
+    };
+
+    let recommendation = if final_score >= 60 {
+        "BLOCK & DO NOT OPEN: High-confidence phishing, dropper, or Threat Intel C2 link."
+    } else if final_score >= 30 {
+        "CAUTION: Verify destination identity in sandbox before opening or downloading."
+    } else {
+        "Destination passes URL reputation, homograph, entropy, and Threat Intel checks."
+    };
+
+    let explanation = if !factors.is_empty() {
+        format!(
+            "Analyzed '{}' ({}) with {} heuristic/reputation signal(s). Risk score: {}/100.",
+            host,
+            scheme.to_uppercase(),
+            factors.len(),
+            final_score
+        )
+    } else {
+        format!("No malicious URL indicators detected for '{}'.", host)
+    };
+
+    Ok(serde_json::json!({
+        "input": raw_input,
+        "normalized_url": refanged,
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "path": path_only,
+        "tld": tld,
+        "is_valid": true,
+        "risk_score": final_score,
+        "verdict": verdict,
+        "severity": severity,
+        "category": category,
+        "mitre_technique": mitre_technique,
+        "flags": flags,
+        "factors": factors,
+        "threat_intel_match": ti_hit,
+        "brand_impersonation": impersonated_brand,
+        "punycode_decoded": puny_decoded,
+        "entropy": host_entropy,
+        "recommendation": recommendation,
         "explanation": explanation,
     }))
 }
@@ -2256,12 +3159,12 @@ pub async fn launch_sandbox_jail(
     let bytes = if let Some(val) = content {
         extract_bytes(&val)
     } else if std::path::Path::new(&target).is_file() {
-        std::fs::read(&target).unwrap_or_default()
+        read_bounded_file(std::path::Path::new(&target), 16 * 1024 * 1024).unwrap_or_default()
     } else {
         target.as_bytes().to_vec()
     };
 
-    let sha = blake3::hash(&bytes).to_hex().to_string();
+    let sha = sha256_hex(&bytes);
     let ent = shannon_entropy(&bytes);
     let text_lower = String::from_utf8_lossy(&bytes).to_lowercase();
     let matched: Vec<String> = builtin_signatures()
@@ -2324,7 +3227,7 @@ pub async fn launch_sandbox_jail(
         "observed_behaviors": [{
             "timestamp": now,
             "category": "Static File Inspection",
-            "description": format!("SHA/BLAKE3={} • Entropy={:.3} • Size={} B", &sha[..16], ent, bytes.len()),
+            "description": format!("SHA256={} • Entropy={:.3} • Size={} B", &sha[..16], ent, bytes.len()),
             "severity": threat_level.to_lowercase(),
             "risk": threat_level.to_lowercase(),
         }],
@@ -2489,7 +3392,7 @@ fn scan_bytes_internal(
     data: &[u8],
     is_quarantined: bool,
 ) -> MalwareScanResult {
-    let hash = blake3::hash(data).to_hex().to_string();
+    let hash = sha256_hex(data);
     let entropy = shannon_entropy(data);
     let target_lower = target_path.to_lowercase();
 
@@ -2707,7 +3610,7 @@ pub fn scan_malware_target(
     let data = if let Some(val) = content {
         extract_bytes(&val)
     } else if std::path::Path::new(&target).is_file() {
-        std::fs::read(&target).unwrap_or_default()
+        read_bounded_file(std::path::Path::new(&target), 16 * 1024 * 1024).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -2815,9 +3718,8 @@ pub async fn quick_system_av_scan(state: State<'_, Arc<AppState>>) -> Res<serde_
             if exe_l.starts_with("/usr/lib") || exe_l.starts_with("/lib") {
                 continue;
             }
-            if let Ok(data) = std::fs::read(exe) {
-                let sample = &data[..data.len().min(512 * 1024)];
-                let r = scan_bytes_internal(exe, sample, false);
+            if let Some(sample) = read_bounded_file(std::path::Path::new(exe), 512 * 1024) {
+                let r = scan_bytes_internal(exe, &sample, false);
                 if r.status != "clean" {
                     hits.push(r);
                 }
@@ -2885,10 +3787,12 @@ pub fn quarantine_malware(
 ) -> Res<serde_json::Value> {
     let mut target_path = id.clone();
     if let Ok(mut list) = state.malware_results.lock() {
+        if let Some(found) = list.iter().find(|r| r.id == id || r.target_path == id) {
+            target_path = found.target_path.clone();
+        }
         if action == "delete" {
-            list.retain(|r| r.id != id && r.target_path != id);
+            list.retain(|r| r.id != id && r.target_path != id && r.target_path != target_path);
         } else if let Some(item) = list.iter_mut().find(|r| r.id == id || r.target_path == id) {
-            target_path = item.target_path.clone();
             if action == "restore" {
                 item.quarantined = false;
                 item.is_quarantined = false;
@@ -2902,21 +3806,51 @@ pub fn quarantine_malware(
         state.save_persisted("malware_results.json", &*list);
     }
 
+    let q_dir = quarantine_dir(&state);
+    let src = std::path::Path::new(&target_path);
+    let q_copy = src
+        .file_name()
+        .map(|fname| q_dir.join(fname));
+
     if action == "quarantine" {
-        let q_dir = quarantine_dir(&state);
-        let src = std::path::Path::new(&target_path);
         if src.is_file() {
-            let fname = src.file_name().unwrap_or_default();
-            let dest = q_dir.join(fname);
-            if std::fs::rename(src, &dest).is_err() {
-                let _ = std::fs::copy(src, &dest);
-                let _ = std::fs::remove_file(src);
+            if let Some(ref dest) = q_copy {
+                if std::fs::rename(src, dest).is_err() {
+                    let _ = std::fs::copy(src, dest);
+                    let _ = std::fs::remove_file(src);
+                }
             }
         }
         let _ = app.emit(
             "file-quarantined",
             &serde_json::json!({ "path": target_path, "ts": chrono::Utc::now().timestamp_millis() }),
         );
+    } else if action == "restore" {
+        if let Some(ref q_src) = q_copy {
+            if q_src.is_file() {
+                if let Some(parent) = src.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::rename(q_src, src).is_err() {
+                    if std::fs::copy(q_src, src).is_ok() {
+                        let _ = std::fs::remove_file(q_src);
+                    }
+                }
+            }
+        }
+        let _ = app.emit(
+            "file-restored",
+            &serde_json::json!({ "path": target_path, "ts": chrono::Utc::now().timestamp_millis() }),
+        );
+    } else if action == "delete" {
+        if src.is_file() {
+            let _ = std::fs::remove_file(src);
+        }
+        if let Some(ref q_src) = q_copy {
+            if q_src.is_file() {
+                let _ = std::fs::remove_file(q_src);
+            }
+        }
     }
 
     Ok(serde_json::json!({
@@ -2950,6 +3884,10 @@ pub fn set_auto_remediation(enabled: bool, state: State<'_, Arc<AppState>>) -> R
     if let Ok(mut r) = state.auto_remediation.lock() {
         *r = enabled;
     }
+    if let Ok(mut cfg) = state.settings.lock() {
+        cfg.auto_remediation_enabled = enabled;
+        state.save_persisted("system_settings.json", &*cfg);
+    }
     Ok(enabled)
 }
 
@@ -2968,6 +3906,7 @@ pub fn update_system_settings(
     tamper_proof_audit: Option<bool>,
     auto_update_enabled: Option<bool>,
     realtime_av_enabled: Option<bool>,
+    auto_remediation_enabled: Option<bool>,
     state: State<'_, Arc<AppState>>,
 ) -> Res<SystemSettings> {
     let mut cfg = state.settings.lock().map_err(je)?;
@@ -2988,6 +3927,12 @@ pub fn update_system_settings(
     }
     if let Some(v) = realtime_av_enabled {
         cfg.realtime_av_enabled = v;
+    }
+    if let Some(v) = auto_remediation_enabled {
+        cfg.auto_remediation_enabled = v;
+        if let Ok(mut r) = state.auto_remediation.lock() {
+            *r = v;
+        }
     }
     let snapshot = cfg.clone();
     drop(cfg);
@@ -3130,7 +4075,7 @@ fn file_len(p: &std::path::Path) -> u64 {
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn prune_logs(
-    _older_than_ms: Option<u64>,
+    older_than_ms: Option<u64>,
     _max_debug_entries: Option<u32>,
     clean_temp_files: Option<bool>,
     clean_sandbox: Option<bool>,
@@ -3139,12 +4084,29 @@ pub fn prune_logs(
 ) -> Res<serde_json::Value> {
     let mut freed = 0u64;
     let mut deleted = 0u32;
+    let mut sandbox_deleted = 0u32;
+    let cutoff = older_than_ms
+        .filter(|&ms| ms > 0)
+        .and_then(|ms| std::time::SystemTime::now().checked_sub(std::time::Duration::from_millis(ms)));
+
+    let is_expired = |meta: &std::fs::Metadata| -> bool {
+        match cutoff {
+            Some(c) => meta.modified().map(|m| m <= c).unwrap_or(true),
+            None => true,
+        }
+    };
+
     if clean_temp_files.unwrap_or(true) {
         let q = quarantine_dir(&state);
         if let Ok(rd) = std::fs::read_dir(&q) {
             for e in rd.flatten() {
                 if e.path().is_file() {
-                    freed += e.metadata().map(|m| m.len()).unwrap_or(0);
+                    if let Ok(meta) = e.metadata() {
+                        if !is_expired(&meta) {
+                            continue;
+                        }
+                        freed += meta.len();
+                    }
                     if std::fs::remove_file(e.path()).is_ok() {
                         deleted += 1;
                     }
@@ -3156,7 +4118,15 @@ pub fn prune_logs(
         let s = sandbox_root(&state);
         if let Ok(rd) = std::fs::read_dir(&s) {
             for e in rd.flatten() {
+                if let Ok(meta) = e.metadata() {
+                    if !is_expired(&meta) {
+                        continue;
+                    }
+                }
+                let (_, dir_bytes) = dir_size(&e.path());
                 if std::fs::remove_dir_all(e.path()).is_ok() {
+                    freed += dir_bytes;
+                    sandbox_deleted += 1;
                     deleted += 1;
                 }
             }
@@ -3180,7 +4150,7 @@ pub fn prune_logs(
         "pruned_debug_entries": 0,
         "temp_files_deleted": deleted,
         "pruned_temp_files": deleted,
-        "sandbox_artifacts_deleted": if clean_sandbox.unwrap_or(false) { 1 } else { 0 },
+        "sandbox_artifacts_deleted": sandbox_deleted,
         "pcap_buffers_deleted": 0,
         "timestamp": now,
     }))

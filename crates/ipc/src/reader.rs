@@ -18,13 +18,17 @@ pub struct IpcReader {
     inner: IpcListenerInner,
 }
 
+fn is_tcp_endpoint(s: &str) -> bool {
+    s.parse::<std::net::SocketAddr>().is_ok()
+}
+
 impl IpcReader {
     pub async fn listen(socket_path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = socket_path.as_ref();
         let path_str = path.to_string_lossy();
 
-        if path_str.contains(':') || cfg!(windows) {
-            let addr = if path_str.contains(':') {
+        if is_tcp_endpoint(&path_str) || cfg!(windows) {
+            let addr = if is_tcp_endpoint(&path_str) {
                 path_str.to_string()
             } else {
                 "127.0.0.1:50054".to_string()
@@ -88,7 +92,12 @@ impl IpcStreamReader {
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => { debug!("IPC writer disconnected"); return None; }
             Err(e) => return Some(Err(IpcError::Io(e))),
         }
+        const MAX_IPC_PAYLOAD: usize = 16 * 1024 * 1024;
         let payload_len = u32::from_be_bytes(len_buf) as usize;
+        if payload_len == 0 || payload_len > MAX_IPC_PAYLOAD {
+            warn!(payload_len, "rejecting oversized or empty IPC frame");
+            return Some(Err(IpcError::PayloadTooLarge(payload_len)));
+        }
         let mut payload = vec![0u8; payload_len];
 
         let payload_res = match self {

@@ -22,6 +22,7 @@ import {
   isValidIpAddress,
   isValidCidr,
   matchThreatIntel,
+  analyzeUrlOrLink,
   computeAuditEntryDigest,
   verifyAuditChainEntries,
 } from "./server-security";
@@ -304,6 +305,10 @@ let lastPrunedTs: number | null = autoPruneConfig.last_pruned_ts ?? null;
 let filesScannedCount = malwareResultsStore.length;
 let threatsBlockedCount = incidentsStore.filter((i: any) => !i.resolved).length;
 
+function recomputeThreatsBlocked() {
+  threatsBlockedCount = incidentsStore.filter((i: any) => !i.resolved).length;
+}
+
 function pushTelemetry(ev: any) {
   telemetryStore.unshift(ev);
   if (telemetryStore.length > 300) telemetryStore.length = 300;
@@ -319,7 +324,7 @@ function pushDebug(entry: any) {
 function pushIncident(inc: any) {
   incidentsStore.unshift(inc);
   if (incidentsStore.length > 500) incidentsStore.length = 500;
-  threatsBlockedCount++;
+  recomputeThreatsBlocked();
   writeJson(INCIDENTS_FILE, incidentsStore);
   broadcastSse("anomaly", inc);
 }
@@ -895,10 +900,17 @@ function parseNetworkConnections(inodeToProc: Map<string, { pid: number; name: s
         const procName = owner ? owner.name : localPort === PORT ? "aegis-server" : "kernel";
 
         const isBlocked = blockedSet.has(remoteIp);
-        const iocHit = remoteIp && remoteIp !== "0.0.0.0" && remoteIp !== "127.0.0.1" && remoteIp !== "::" && remoteIp !== "::1"
-          ? matchThreatIntel(remoteIp, threatIntelFeed)
-          : null;
-        const isSuspiciousPort = [4444, 6666, 1337, 31337, 9001].includes(remotePort) && remoteIp !== "0.0.0.0" && remoteIp !== "127.0.0.1";
+        const isLocal = !remoteIp || remoteIp === "0.0.0.0" || remoteIp === "127.0.0.1" || remoteIp === "::" || remoteIp === "::1";
+        const iocHit = !isLocal ? matchThreatIntel(remoteIp, threatIntelFeed) : null;
+        const isSuspiciousPort = [4444, 4445, 6666, 6667, 1337, 31337, 8888, 9001, 5555].includes(remotePort) && !isLocal;
+        const isSsrfMetadata = remoteIp === "169.254.169.254";
+        const procLower = procName.toLowerCase();
+        const isLateralPort =
+          [445, 3389, 5985, 5986, 135].includes(remotePort) &&
+          !isLocal &&
+          stateName !== "LISTEN" &&
+          !["kernel", "smbd", "winbindd", "rdesktop", "xfreerdp", "remmina", "svchost.exe"].includes(procLower);
+        const isCleartextProto = [21, 23].includes(remotePort) && !isLocal && stateName !== "LISTEN";
 
         let threat = "safe";
         let threat_flag: string | null = null;
@@ -912,10 +924,22 @@ function parseNetworkConnections(inodeToProc: Map<string, { pid: number; name: s
           threat = "c2_detected";
           threat_flag = `THREAT_INTEL_${iocHit.threat_type.toUpperCase()}`;
           threat_reason = `Threat Intel Match: ${iocHit.threat_type} (${iocHit.confidence}% confidence)`;
+        } else if (isSsrfMetadata) {
+          threat = "c2_detected";
+          threat_flag = "SSRF_METADATA";
+          threat_reason = `Process '${procName}' accessed cloud metadata service 169.254.169.254:${remotePort}`;
         } else if (isSuspiciousPort) {
           threat = "c2_detected";
           threat_flag = "C2_NONSTANDARD_PORT";
-          threat_reason = `Outbound socket on suspicious port ${remotePort}`;
+          threat_reason = `Outbound socket on suspicious C2 port ${remotePort}`;
+        } else if (isLateralPort) {
+          threat = "suspicious";
+          threat_flag = "LATERAL_MOVEMENT";
+          threat_reason = `Outbound lateral administration probe from '${procName}' to port ${remotePort}`;
+        } else if (isCleartextProto) {
+          threat = "suspicious";
+          threat_flag = "CLEARTEXT_PROTOCOL";
+          threat_reason = `Unencrypted legacy protocol (${remotePort === 23 ? "Telnet" : "FTP"}) connection`;
         }
 
         conns.push({
@@ -958,20 +982,32 @@ const alertedIncidentsKey = new Set<string>();
 let seenDuplicateArpKey = "";
 const procExeAvCache = new Map<string, { mtimeMs: number; verdict: ReturnType<typeof scanProcessForMalware> }>();
 
-function readBoundedExeBytes(exePath: string | null): Buffer | null {
-  if (!exePath || exePath.endsWith(" (deleted)")) return null;
+function safeReadBoundedFile(filePath: string, maxBytes = 16 * 1024 * 1024): Buffer | null {
+  let fd: number | null = null;
   try {
-    const st = fs.statSync(exePath);
-    if (!st.isFile() || st.size === 0) return null;
-    const cap = Math.min(st.size, 2 * 1024 * 1024);
-    const fd = fs.openSync(exePath, "r");
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return null;
+    if (st.size === 0) return Buffer.alloc(0);
+    const cap = Math.min(st.size, maxBytes);
+    fd = fs.openSync(filePath, "r");
     const buf = Buffer.alloc(cap);
-    fs.readSync(fd, buf, 0, cap, 0);
-    fs.closeSync(fd);
-    return buf;
+    const bytesRead = fs.readSync(fd, buf, 0, cap, 0);
+    return bytesRead < cap ? buf.subarray(0, bytesRead) : buf;
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
   }
+}
+
+function readBoundedExeBytes(exePath: string | null): Buffer | null {
+  if (!exePath || exePath.endsWith(" (deleted)")) return null;
+  const buf = safeReadBoundedFile(exePath, 2 * 1024 * 1024);
+  return buf && buf.length > 0 ? buf : null;
 }
 
 function inspectProcWithLiveAv(p: ProcessRaw): void {
@@ -1013,7 +1049,6 @@ function promoteProcessAvHit(p: ProcessRaw, av: NonNullable<ReturnType<typeof sc
   const key = `av:${p.pid}:${av.rule}`;
   if (alertedIncidentsKey.has(key)) return;
   alertedIncidentsKey.add(key);
-  threatsBlockedCount++;
 
   pushIncident({
     id: `inc-procav-${p.pid}-${Date.now()}`,
@@ -1447,6 +1482,18 @@ function runKernelPoll(isInitial = false) {
         });
       }
     }
+    for (const oldPid of knownPids.keys()) {
+      if (!procByPid.has(oldPid)) {
+        portSweepTracker.delete(oldPid);
+        const prefixStd = `${oldPid}:`;
+        const prefixAv = `av:${oldPid}:`;
+        for (const k of alertedIncidentsKey) {
+          if (k.startsWith(prefixStd) || k.startsWith(prefixAv)) {
+            alertedIncidentsKey.delete(k);
+          }
+        }
+      }
+    }
     knownPids = procByPid;
   }
 
@@ -1684,14 +1731,29 @@ function buildLocalPacketInspectionSnapshot(conns: any[], arpEntries: Array<{ ip
       const rem = c.remote_ip || "";
       if (!rem || rem === "0.0.0.0" || rem === "127.0.0.1" || rem === "::" || rem === "::1") continue;
 
-      if (c.threat === "c2_detected") {
-        const dupId = `pkt-c2-${c.pid}-${c.remote_ip}-${c.remote_port}`;
+      if (c.threat === "c2_detected" || c.threat === "suspicious") {
+        const isCriticalC2 = c.threat === "c2_detected";
+        const cat = c.threat_flag === "SSRF_METADATA"
+          ? "SSRF_METADATA"
+          : c.threat_flag === "LATERAL_MOVEMENT"
+          ? "LATERAL_MOVEMENT"
+          : c.threat_flag === "CLEARTEXT_PROTOCOL"
+          ? "CLEARTEXT_PROTOCOL"
+          : "C2_CHANNEL_HIT";
+        const ruleCode = c.threat_flag === "SSRF_METADATA"
+          ? "PKT-SSRF-001"
+          : c.threat_flag === "LATERAL_MOVEMENT"
+          ? "PKT-LAT-001"
+          : c.threat_flag === "CLEARTEXT_PROTOCOL"
+          ? "PKT-CLR-001"
+          : "PKT-C2-001";
+        const dupId = `pkt-${cat}-${c.pid}-${c.remote_ip}-${c.remote_port}`;
         if (!packetFindingsStore.some((f) => f.id.startsWith(dupId) && nowMs - f.ts_ms < 15000)) {
           packetFindingsStore.unshift({
             id: `${dupId}-${nowMs}`,
-            category: "C2_CHANNEL_HIT",
-            severity: "high",
-            rule: "PKT-C2-001",
+            category: cat,
+            severity: isCriticalC2 ? "high" : "medium",
+            rule: ruleCode,
             pid: c.pid,
             process: c.process_name,
             protocol: String(c.protocol || "TCP").toUpperCase(),
@@ -1700,7 +1762,7 @@ function buildLocalPacketInspectionSnapshot(conns: any[], arpEntries: Array<{ ip
             state: c.state,
             summary: c.threat_reason || `Suspicious remote flow to ${c.remote_ip}:${c.remote_port}`,
             signature_hit: c.threat_flag || "L4_C2_PORT",
-            action_taken: "ALERTED",
+            action_taken: isCriticalC2 ? "ALERTED" : "MONITORED",
             ts_ms: nowMs,
           });
         }
@@ -1756,6 +1818,27 @@ function buildLocalPacketInspectionSnapshot(conns: any[], arpEntries: Array<{ ip
           summary: `${synRecv} half-open SYN_RECV sockets exceed threshold (${cfg.syn_flood_threshold})`,
           signature_hit: "L4_HALF_OPEN_SYN_BACKLOG",
           action_taken: "RATE_MONITORED",
+          ts_ms: nowMs,
+        });
+      }
+    }
+
+    if (snmp.tcp_out_segs > 200 && snmp.retrans_rate_pct > 15) {
+      if (!packetFindingsStore.some((f) => f.rule === "PKT-RETRANS-001" && nowMs - f.ts_ms < 20000)) {
+        packetFindingsStore.unshift({
+          id: `pkt-retrans-${nowMs}`,
+          category: "HIGH_RETRANS_ANOMALY",
+          severity: "medium",
+          rule: "PKT-RETRANS-001",
+          pid: 0,
+          process: "kernel-tcp-stack",
+          protocol: "TCP",
+          src_endpoint: "host",
+          dst_endpoint: "outbound",
+          state: "ACTIVE",
+          summary: `Elevated TCP retransmission rate (${snmp.retrans_rate_pct}%) may indicate packet loss, ARP MITM, or stealth SYN probe`,
+          signature_hit: "TCP_RETRANS_SPIKE",
+          action_taken: "MONITORED",
           ts_ms: nowMs,
         });
       }
@@ -1837,18 +1920,25 @@ async function queryGoBridge(action: string, extra: Record<string, any> = {}): P
 }
 
 function performStoragePrune(opts: {
+  older_than_ms?: number;
   clean_temp_files?: boolean;
   clean_sandbox?: boolean;
   max_debug_entries?: number;
 }) {
   let freed = 0;
   let filesDeleted = 0;
+  let sandboxDeleted = 0;
+  const maxAgeMs = Number(opts.older_than_ms) > 0 ? Number(opts.older_than_ms) : 0;
+  const cutoffMs = maxAgeMs > 0 ? Date.now() - maxAgeMs : 0;
+
   if (opts.clean_temp_files !== false) {
     for (const dir of [QUARANTINE_DIR, LEGACY_SAMPLES_DIR]) {
       try {
         for (const f of fs.readdirSync(dir)) {
           const p = path.join(dir, f);
-          freed += fs.statSync(p).size;
+          const st = fs.statSync(p);
+          if (cutoffMs > 0 && st.mtimeMs > cutoffMs) continue;
+          freed += st.size;
           fs.unlinkSync(p);
           filesDeleted++;
         }
@@ -1858,7 +1948,11 @@ function performStoragePrune(opts: {
   if (opts.clean_sandbox) {
     try {
       for (const d of fs.readdirSync(SANDBOX_DIR)) {
-        fs.rmSync(path.join(SANDBOX_DIR, d), { recursive: true, force: true });
+        const dp = path.join(SANDBOX_DIR, d);
+        const st = fs.statSync(dp);
+        if (cutoffMs > 0 && st.mtimeMs > cutoffMs) continue;
+        fs.rmSync(dp, { recursive: true, force: true });
+        sandboxDeleted++;
         filesDeleted++;
       }
     } catch {}
@@ -1882,7 +1976,7 @@ function performStoragePrune(opts: {
     pruned_debug_entries: dbgDeleted,
     temp_files_deleted: filesDeleted,
     pruned_temp_files: filesDeleted,
-    sandbox_artifacts_deleted: opts.clean_sandbox ? 1 : 0,
+    sandbox_artifacts_deleted: sandboxDeleted,
     pcap_buffers_deleted: 0,
     timestamp: lastPrunedTs,
   };
@@ -2023,8 +2117,11 @@ function scanFileSystemEntropy(targetPath: string, rawContent?: any): any {
       const s = fs.statSync(p);
       if (s.isDirectory()) {
         scanDir(p);
-      } else {
-        const buf = fs.readFileSync(p);
+      } else if (s.isFile()) {
+        const buf = safeReadBoundedFile(p, 16 * 1024 * 1024);
+        if (!buf) {
+          throw new Error(`Unable to read regular file at ${p}`);
+        }
         const ent = calculateShannonEntropy(buf);
         const fmt = detectFileFormat(buf, p);
         const risk =
@@ -2257,8 +2354,8 @@ function inspectRealSandboxTarget(
   const resolvedInput = path.resolve(samplePathOrName);
   let loadedFromDisk = false;
   if (!buf && fs.existsSync(resolvedInput) && fs.statSync(resolvedInput).isFile()) {
-    buf = fs.readFileSync(resolvedInput);
-    loadedFromDisk = true;
+    buf = safeReadBoundedFile(resolvedInput, 16 * 1024 * 1024) ?? undefined;
+    loadedFromDisk = Boolean(buf);
   }
   if (!buf) {
     throw new Error(`Target file not found on disk and no file bytes uploaded: ${samplePathOrName}`);
@@ -2535,18 +2632,16 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         if (contentBuf && contentBuf.length > 0) {
           buf = contentBuf;
         } else if (fs.existsSync(path.resolve(target))) {
-          const st = fs.statSync(path.resolve(target));
+          const resolvedTarget = path.resolve(target);
+          const st = fs.statSync(resolvedTarget);
           if (st.isDirectory()) {
             return res.status(400).json({ error: "Target is a directory; use SCAN DIR or specify a file path." });
           }
-          if (st.size > 16 * 1024 * 1024) {
-            const fd = fs.openSync(path.resolve(target), "r");
-            buf = Buffer.alloc(16 * 1024 * 1024);
-            fs.readSync(fd, buf, 0, buf.length, 0);
-            fs.closeSync(fd);
-          } else {
-            buf = fs.readFileSync(path.resolve(target));
+          const readBuf = safeReadBoundedFile(resolvedTarget, 16 * 1024 * 1024);
+          if (!readBuf) {
+            return res.status(400).json({ error: `Target is not a readable regular file: ${resolvedTarget}` });
           }
+          buf = readBuf;
         } else {
           return res.json({
             id: `res-${Date.now()}`,
@@ -2602,7 +2697,10 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         }
         const stRoot = fs.statSync(dirPath);
         if (!stRoot.isDirectory()) {
-          const singleBuf = fs.readFileSync(dirPath);
+          const singleBuf = safeReadBoundedFile(dirPath, 16 * 1024 * 1024);
+          if (!singleBuf) {
+            return res.status(400).json({ error: `Target is not a readable file or directory: ${dirPath}` });
+          }
           const scanned = scanRealBytesForViruses(dirPath, singleBuf);
           malwareResultsStore.unshift(scanned);
           writeJson(MALWARE_RESULTS_FILE, malwareResultsStore);
@@ -2647,7 +2745,11 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
                     skipped++;
                     continue;
                   }
-                  const buf = fs.readFileSync(full);
+                  const buf = safeReadBoundedFile(full, 4 * 1024 * 1024);
+                  if (!buf) {
+                    skipped++;
+                    continue;
+                  }
                   const scanned = scanRealBytesForViruses(full, buf);
                   dirResults.push(scanned);
                   if (scanned.is_infected) {
@@ -2798,7 +2900,8 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
               try {
                 const st = fs.statSync(full);
                 if (st.size === 0 || st.size > 4 * 1024 * 1024) continue;
-                const buf = fs.readFileSync(full);
+                const buf = safeReadBoundedFile(full, 4 * 1024 * 1024);
+                if (!buf) continue;
                 const scanned = scanRealBytesForViruses(full, buf);
                 filesScanned++;
                 if (scanned.status !== "clean") {
@@ -2931,13 +3034,14 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
       }
 
       case "delete_canary": {
-        const c = activeCanaries.get(args.id);
+        const cid = String(args.id || args.token_id || "");
+        const c = activeCanaries.get(cid);
         if (c) {
           if (c.watcher) c.watcher.close();
           try {
             if (fs.existsSync(c.file_path)) fs.unlinkSync(c.file_path);
           } catch {}
-          activeCanaries.delete(args.id);
+          activeCanaries.delete(cid);
           persistCanaries();
           recordAuditAction("DELETE_CANARY", 0, c.file_path, `Removed canary honeytoken ${c.id}`);
         }
@@ -2945,7 +3049,8 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
       }
 
       case "rearm_canary": {
-        const c = activeCanaries.get(args.id);
+        const cid = String(args.id || args.token_id || "");
+        const c = activeCanaries.get(cid);
         if (!c) return res.status(404).json({ error: "Canary token not found." });
         c.triggered = false;
         c.last_event_ts = Date.now();
@@ -2970,7 +3075,8 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
       }
 
       case "trigger_canary_test": {
-        const c = activeCanaries.get(args.id);
+        const cid = String(args.id || args.token_id || "");
+        const c = activeCanaries.get(cid);
         if (!c) return res.status(404).json({ error: "Canary token not found." });
         if (!fs.existsSync(c.file_path)) {
           fs.mkdirSync(path.dirname(c.file_path), { recursive: true });
@@ -2995,6 +3101,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         const inc = incidentsStore.find((i) => i.id === args.id);
         if (inc) {
           inc.resolved = true;
+          recomputeThreatsBlocked();
           writeJson(INCIDENTS_FILE, incidentsStore);
           broadcastSse("incident-resolved", { id: args.id });
         }
@@ -3066,11 +3173,14 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
           }
         }
 
-        if (args.incidentId) {
-          const inc = incidentsStore.find((i) => i.id === args.incidentId);
+        const incId = args.incidentId || args.incident_id;
+        if (incId) {
+          const inc = incidentsStore.find((i) => i.id === incId);
           if (inc) {
             inc.resolved = true;
+            recomputeThreatsBlocked();
             writeJson(INCIDENTS_FILE, incidentsStore);
+            broadcastSse("incident-resolved", { id: incId });
           }
         }
 
@@ -3079,7 +3189,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
           pid,
           processName,
           args.note || `Action executed via dashboard`,
-          args.incidentId,
+          incId,
           "success",
           outcome
         );
@@ -3165,11 +3275,11 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         const item = malwareResultsStore.find((m) => m.id === args.id);
         let bytes: Buffer | undefined = undefined;
         if (item?.file_path && fs.existsSync(item.file_path)) {
-          bytes = fs.readFileSync(item.file_path);
+          bytes = safeReadBoundedFile(item.file_path, 16 * 1024 * 1024) ?? undefined;
         } else if (item?.quarantine_path && fs.existsSync(item.quarantine_path)) {
           try {
             fs.chmodSync(item.quarantine_path, 0o400);
-            bytes = fs.readFileSync(item.quarantine_path);
+            bytes = safeReadBoundedFile(item.quarantine_path, 16 * 1024 * 1024) ?? undefined;
             fs.chmodSync(item.quarantine_path, 0o000);
           } catch {}
         }
@@ -3255,6 +3365,72 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         return res.json(true);
       }
 
+      case "analyze_url": {
+        const rawUrl = String(args.url || args.link || args.value || "").trim();
+        if (!rawUrl) {
+          return res.status(400).json({ error: "URL or link input is required" });
+        }
+        const analysis = analyzeUrlOrLink(rawUrl, threatIntelFeed);
+        const goUrlCheck = await queryGoBridge("analyze_url", { url: analysis.normalized_url });
+        if (goUrlCheck?.ok && goUrlCheck.url_verdict?.flags?.length) {
+          for (const flg of goUrlCheck.url_verdict.flags) {
+            if (!analysis.flags.includes(flg)) analysis.flags.push(flg);
+          }
+        }
+        if (analysis.is_valid) {
+          pushDnsQuery({
+            id: `dns-url-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            domain: analysis.host,
+            query: analysis.normalized_url,
+            query_type: "URL",
+            qtype: "URL",
+            client_pid: process.pid,
+            process: "link-analyzer",
+            process_name: "link-analyzer",
+            status: analysis.risk_score >= 60 ? "BLOCKED" : analysis.risk_score >= 30 ? "FLAGGED" : "ALLOWED",
+            verdict: analysis.risk_score >= 60 ? "malicious_c2" : analysis.risk_score >= 30 ? "suspicious_tunnel" : "safe",
+            resolved_ip: isValidIpAddress(analysis.host) ? analysis.host : null,
+            threat_score: analysis.risk_score,
+            ts: Date.now(),
+          });
+        }
+        if (analysis.risk_score >= 60) {
+          const attackEvt = {
+            id: `atk-url-${Date.now()}`,
+            attack_type: analysis.category.toUpperCase(),
+            severity: analysis.severity,
+            source_ip: analysis.host,
+            remote_ip: analysis.host,
+            target_port: analysis.port || (analysis.scheme === "http" ? 80 : 443),
+            target_process: "link-analyzer",
+            packet_count: 1,
+            summary: `${analysis.verdict} (${analysis.risk_score}/100): ${analysis.explanation}`,
+            status: "DETECTED",
+            action_taken: "ALERTED",
+            ts: Date.now(),
+            timestamp: Date.now(),
+          };
+          networkAttacksStore.unshift(attackEvt);
+          if (networkAttacksStore.length > 80) networkAttacksStore.length = 80;
+          broadcastSse("network-attack", attackEvt);
+          pushTelemetry({
+            id: `tel-url-${Date.now()}`,
+            ts: Date.now(),
+            event_type: "URL_THREAT",
+            process: "link-analyzer",
+            parent: "aegis-engine",
+            pid: process.pid,
+            score: analysis.risk_score,
+            verdict: "alert",
+            severity: analysis.severity,
+            rule: "NET-URL-001",
+            detail: `${analysis.host}: ${analysis.flags.join(", ")}`,
+            explanation: analysis.explanation,
+          });
+        }
+        return res.json(analysis);
+      }
+
       case "check_ioc_manual": {
         const q = (args.value || "").trim().toLowerCase();
         const hit = matchThreatIntel(q, threatIntelFeed);
@@ -3282,6 +3458,27 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
             confidence: hit.confidence,
             context: args.context || "manual-lookup",
           });
+        }
+        // Heuristic fallback check if user checks a suspicious domain/URL without exact IOC feed hit
+        if (q.includes("://") || q.includes(".")) {
+          const heuristic = analyzeUrlOrLink(q, threatIntelFeed);
+          if (heuristic.is_valid && heuristic.risk_score >= 30) {
+            pushDnsQuery({
+              id: `dns-heur-${Date.now()}`,
+              domain: heuristic.host,
+              query: heuristic.normalized_url,
+              query_type: "DNS/URL",
+              qtype: "DNS/URL",
+              client_pid: process.pid,
+              process: "manual-lookup",
+              process_name: "manual-lookup",
+              status: "FLAGGED",
+              verdict: heuristic.risk_score >= 60 ? "malicious_c2" : "suspicious_tunnel",
+              resolved_ip: isValidIpAddress(heuristic.host) ? heuristic.host : null,
+              threat_score: heuristic.risk_score,
+              ts: Date.now(),
+            });
+          }
         }
         return res.json(null);
       }
@@ -3363,6 +3560,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
       case "prune_logs": {
         return res.json(
           performStoragePrune({
+            older_than_ms: args.older_than_ms,
             clean_temp_files: args.clean_temp_files,
             clean_sandbox: args.clean_sandbox,
             max_debug_entries: args.max_debug_entries,
@@ -3382,9 +3580,11 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
           tamper_proof_audit: args.tamper_proof_audit ?? systemSettings.tamper_proof_audit,
           auto_update_enabled: args.auto_update_enabled ?? systemSettings.auto_update_enabled,
           realtime_av_enabled: args.realtime_av_enabled ?? systemSettings.realtime_av_enabled,
+          auto_remediation_enabled: args.auto_remediation_enabled ?? systemSettings.auto_remediation_enabled,
         };
         systemSettings = next;
         autoUpdateEnabled = next.auto_update_enabled;
+        autoRemediationEnabled = Boolean(next.auto_remediation_enabled);
         netDefenseConfig.ids_enabled = next.net_admin_enabled;
         writeJson(SYSTEM_SETTINGS_FILE, systemSettings);
         writeJson(NET_CONFIG_FILE, netDefenseConfig);

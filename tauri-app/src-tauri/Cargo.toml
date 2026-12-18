@@ -30,6 +30,7 @@ tracing-subscriber = { workspace = true }
 chrono      = { workspace = true }
 uuid        = { workspace = true }
 blake3      = { workspace = true }
+sha2        = { workspace = true }
 
 # Internal engines
 active-defense = { path = "../../crates/active-defense" }

@@ -513,6 +513,36 @@ export interface ThreatIntelFeedEntry {
   added_ts?: number;
 }
 
+export interface UrlAnalysisFactor {
+  name: string;
+  impact: number;
+  desc: string;
+}
+
+export interface UrlAnalysisResult {
+  input: string;
+  normalized_url: string;
+  scheme: string;
+  host: string;
+  port: number | null;
+  path: string;
+  tld: string;
+  is_valid: boolean;
+  risk_score: number;
+  verdict: "SAFE" | "LOW_RISK" | "SUSPICIOUS" | "MALICIOUS" | "CRITICAL" | string;
+  severity: Severity;
+  category: string;
+  mitre_technique: string;
+  flags: string[];
+  factors: UrlAnalysisFactor[];
+  threat_intel_match: (ThreatIntelFeedEntry | IocMatch) | null;
+  brand_impersonation: string | null;
+  punycode_decoded: string | null;
+  entropy: number;
+  recommendation: string;
+  explanation: string;
+}
+
 export interface SnmpCounters {
   ip_in_receives: number;
   ip_out_requests: number;

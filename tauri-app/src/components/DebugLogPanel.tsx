@@ -14,6 +14,7 @@ export default function DebugLogPanel() {
   const [pruneResult, setPruneResult] = useState<PruneResult | null>(null);
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
   const PAGE = 50;
 
   async function load(off: number) {
@@ -21,6 +22,7 @@ export default function DebugLogPanel() {
     try {
       const rows = await invoke<DebugEntry[]>("list_debug_log", { limit: PAGE, offset: off });
       if (Array.isArray(rows)) {
+        setHasMore(rows.length >= PAGE);
         if (off === 0) {
           dispatch({ type: "SET_DEBUG_LOGS", payload: rows });
         } else {
@@ -150,60 +152,63 @@ export default function DebugLogPanel() {
         </div>
       )}
 
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "80px 120px 70px 140px 120px 1fr 60px",
-          padding: "5px 14px",
-          fontSize: 9,
-          color: "var(--tx2)",
-          letterSpacing: "0.08em",
-          textTransform: "uppercase",
-          borderBottom: "1px solid var(--border)",
-          background: "var(--bg1)",
-          flexShrink: 0,
-        }}
-      >
-        <span>RULE</span>
-        <span>PROCESS</span>
-        <span>PID</span>
-        <span>CATEGORY</span>
-        <span>SCORE ADJUSTMENT</span>
-        <span>BENIGN SUPPRESSION REASON</span>
-        <span style={{ textAlign: "right" }}>TIME</span>
-      </div>
+      <div className="table-scroll-x">
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "80px 120px 70px 140px 120px 1fr 60px",
+            minWidth: 780,
+            padding: "5px 14px",
+            fontSize: 9,
+            color: "var(--tx2)",
+            letterSpacing: "0.08em",
+            textTransform: "uppercase",
+            borderBottom: "1px solid var(--border)",
+            background: "var(--bg1)",
+            flexShrink: 0,
+            gap: 8,
+          }}
+        >
+          <span>RULE</span>
+          <span>PROCESS</span>
+          <span>PID</span>
+          <span>CATEGORY</span>
+          <span>SCORE ADJUSTMENT</span>
+          <span>BENIGN SUPPRESSION REASON</span>
+          <span style={{ textAlign: "right" }}>TIME</span>
+        </div>
 
-      <div className="debug-list">
-        {filtered.length === 0 ? (
-          <div className="empty-state">
-            <span className="empty-icon">⊘</span>
-            NO SUPPRESSED ENTRIES MATCHING FILTER
-          </div>
-        ) : (
-          filtered.map((e) => {
-            const isExpanded = expandedId === e.id;
-            return (
-              <div
-                key={e.id}
-                style={{
-                  borderBottom: "1px solid rgba(37,37,50,.45)",
-                  background: isExpanded ? "var(--bg3)" : "transparent",
-                }}
-              >
-                <button
-                  type="button"
-                  aria-expanded={isExpanded}
+        <div className="debug-list" style={{ minWidth: 780 }}>
+          {filtered.length === 0 ? (
+            <div className="empty-state">
+              <span className="empty-icon">⊘</span>
+              NO SUPPRESSED ENTRIES MATCHING FILTER
+            </div>
+          ) : (
+            filtered.map((e) => {
+              const isExpanded = expandedId === e.id;
+              return (
+                <div
+                  key={e.id}
                   style={{
-                    width: "100%",
-                    textAlign: "left",
-                    display: "grid",
-                    gridTemplateColumns: "80px 120px 70px 140px 120px 1fr 60px",
-                    padding: "7px 14px",
-                    alignItems: "center",
-                    gap: 8,
+                    borderBottom: "1px solid rgba(37,37,50,.45)",
+                    background: isExpanded ? "var(--bg3)" : "transparent",
                   }}
-                  onClick={() => setExpandedId(isExpanded ? null : e.id)}
                 >
+                  <button
+                    type="button"
+                    aria-expanded={isExpanded}
+                    style={{
+                      width: "100%",
+                      textAlign: "left",
+                      display: "grid",
+                      gridTemplateColumns: "80px 120px 70px 140px 120px 1fr 60px",
+                      padding: "7px 14px",
+                      alignItems: "center",
+                      gap: 8,
+                    }}
+                    onClick={() => setExpandedId(isExpanded ? null : e.id)}
+                  >
                   <span>
                     <RuleBadge rule={e.rule} />
                   </span>
@@ -287,11 +292,12 @@ export default function DebugLogPanel() {
             );
           })
         )}
-        {entries.length >= PAGE && (
-          <button className="load-more" onClick={() => load(offset)}>
+        {hasMore && (
+          <button type="button" className="load-more" onClick={() => load(offset)}>
             LOAD MORE
           </button>
         )}
+        </div>
       </div>
     </div>
   );

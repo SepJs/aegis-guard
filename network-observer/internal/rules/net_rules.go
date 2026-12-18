@@ -23,6 +23,17 @@ var browserProcs = map[string]bool{
 	"brave": true, "brave.exe": true, "msedge": true, "msedge.exe": true, "opera": true, "opera.exe": true,
 }
 
+var lateralPorts = map[uint16]string{
+	445: "SMB lateral movement", 3389: "RDP remote desktop", 5985: "WinRM HTTP",
+	5986: "WinRM HTTPS", 135: "WMI / DCOM RPC",
+}
+
+var legitimateRemoteClients = map[string]bool{
+	"remmina": true, "xfreerdp": true, "rdesktop": true, "mstsc.exe": true,
+	"smbclient": true, "mount.cifs": true, "gvfsd-smb": true, "finder": true,
+	"cloud-init": true, "systemd-networkd": true, "networkmanager": true,
+}
+
 type RateTracker struct { mu sync.Mutex; counts map[uint32][]time.Time; window time.Duration; threshold int }
 
 func newRateTracker() *RateTracker { return &RateTracker{counts: make(map[uint32][]time.Time), window: 10 * time.Second, threshold: 60} }
@@ -34,6 +45,18 @@ func (r *RateTracker) hit(pid uint32) int {
 	for _, t := range r.counts[pid] { if t.After(cutoff) { recent = append(recent, t) } }
 	recent = append(recent, now)
 	r.counts[pid] = recent
+	if len(r.counts) > 256 {
+		for k, times := range r.counts {
+			if k == pid { continue }
+			var alive []time.Time
+			for _, t := range times { if t.After(cutoff) { alive = append(alive, t) } }
+			if len(alive) == 0 {
+				delete(r.counts, k)
+			} else {
+				r.counts[k] = alive
+			}
+		}
+	}
 	return len(recent)
 }
 
@@ -54,15 +77,27 @@ func (e *NetRuleEngine) Evaluate(c *ConnInfo) *NetAlert {
 	if shellProcs[procLower] && c.RemotePort > 1024 {
 		return &NetAlert{Rule: "NET-002", Confidence: "high", Severity: "critical", Reason: fmt.Sprintf("Interactive shell '%s' (pid %d) initiated outbound socket to %s:%d.", c.Process, c.PID, c.RemoteIP.String(), c.RemotePort), Category: "NET"}
 	}
+	// Cloud instance metadata service (SSRF risk for browsers or unexpected processes)
+	if c.RemoteIP.String() == "169.254.169.254" && !legitimateRemoteClients[procLower] {
+		kind := "Process"
+		if browserProcs[procLower] {
+			kind = "Browser"
+		}
+		return &NetAlert{Rule: "NET-005", Confidence: "high", Severity: "high", Reason: fmt.Sprintf("%s '%s' (pid %d) accessed cloud metadata endpoint 169.254.169.254 (SSRF).", kind, c.Process, c.PID), Category: "NET"}
+	}
+	// Outbound lateral movement / remote admin protocols from non-remote-admin binaries
+	if label, isLat := lateralPorts[c.RemotePort]; isLat && !legitimateRemoteClients[procLower] {
+		return &NetAlert{Rule: "NET-007", Confidence: "medium", Severity: "high", Reason: fmt.Sprintf("Process '%s' (pid %d) opened outbound %s socket to %s:%d.", c.Process, c.PID, label, c.RemoteIP.String(), c.RemotePort), Category: "NET"}
+	}
+	// Unencrypted legacy cleartext protocols
+	if c.RemotePort == 21 || c.RemotePort == 23 {
+		return &NetAlert{Rule: "NET-008", Confidence: "medium", Severity: "medium", Reason: fmt.Sprintf("Process '%s' (pid %d) using unencrypted cleartext port %d (%s).", c.Process, c.PID, c.RemotePort, c.RemoteIP.String()), Category: "NET"}
+	}
 	// Only check rate floods on non-standard web ports so normal HTTP/HTTPS bursts never trigger port-scan alerts
 	if c.RemotePort != 80 && c.RemotePort != 443 && c.RemotePort != 53 {
 		if count := e.rate.hit(c.PID); count >= e.rate.threshold {
 			return &NetAlert{Rule: "NET-003", Confidence: "high", Severity: "high", Reason: fmt.Sprintf("Process '%s' (pid %d) opened %d non-web connections in 10 seconds — port sweep suspected.", c.Process, c.PID, count), Category: "NET"}
 		}
-	}
-	// Browser hitting cloud instance metadata service (SSRF risk)
-	if browserProcs[procLower] && c.RemoteIP.String() == "169.254.169.254" {
-		return &NetAlert{Rule: "NET-005", Confidence: "high", Severity: "high", Reason: fmt.Sprintf("Browser '%s' (pid %d) accessed cloud metadata endpoint 169.254.169.254.", c.Process, c.PID), Category: "NET"}
 	}
 	if c.RemotePort == 53 && shellProcs[procLower] {
 		return &NetAlert{Rule: "NET-006", Confidence: "medium", Severity: "medium", Reason: fmt.Sprintf("Shell '%s' (pid %d) communicating directly over DNS UDP/53.", c.Process, c.PID), Category: "NET"}

@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import net from "net";
 import path from "path";
+import { domainToUnicode } from "url";
 
 export interface ThreatIntelEntryInput {
   id?: string;
@@ -233,6 +234,8 @@ const DOUBLE_EXT_MASQUERADES = [
 const SYSTEM_TRUSTED_EXE_PREFIXES = [
   "/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/", "/lib/", "/lib64/",
   "/bin/", "/sbin/", "/opt/", "/snap/", "/tmp/.mount_", "/app/", "/system/",
+  "/applications/", "/system/library/", "/library/", "/nix/store/", "/var/lib/flatpak/",
+  "c:\\program files\\", "c:\\program files (x86)\\", "c:\\windows\\system32\\",
 ];
 
 export const BENIGN_DESKTOP_DAEMONS = new Set([
@@ -240,7 +243,7 @@ export const BENIGN_DESKTOP_DAEMONS = new Set([
   "gnome-keyring-daemon", "gnome-terminal-server", "gsd-xsettings", "gsd-power",
   "gsd-media-keys", "gsd-color", "gsd-keyboard", "gsd-sound", "gsd-wacom",
   "gsd-sharing", "gsd-rfkill", "gsd-screensaver-proxy", "gsd-datetime", "mutter",
-  "xwayland", "xorg", "kwin_x11", "kwin_wayland", "plasmashell", "kded5", "kded6",
+  "xwayland", "xorg", "kwin_x11", "kwin_wayland", "plasmashell", "kded5", "kded6", "kglobalaccel",
   "systemd", "systemd-journald", "systemd-udevd", "systemd-logind", "systemd-resolved",
   "dbus-daemon", "dbus-broker", "dbus-launch", "pipewire", "pipewire-pulse",
   "wireplumber", "pulseaudio", "gdm", "gdm3", "gdm-session-worker", "sddm",
@@ -248,6 +251,12 @@ export const BENIGN_DESKTOP_DAEMONS = new Set([
   "gvfsd-fuse", "xdg-desktop-portal", "xdg-desktop-portal-gtk", "xdg-desktop-portal-gnome",
   "xdg-document-portal", "xdg-permission-store", "tracker-miner-fs-3", "dconf-service",
   "evolution-source-registry", "evolution-alarm-notify", "goa-daemon", "ibus-daemon",
+  "flatpak-dbus-proxy", "flatpak-portal", "snapd", "packagekitd", "fwupd", "upowerd", "udisksd",
+  "networkmanager", "wpa_supplicant", "avahi-daemon", "cupsd", "bluetoothd", "thermald",
+  "dockerd", "containerd", "containerd-shim", "containerd-shim-runc-v2", "podman", "conmon",
+  "sshd", "cron", "crond", "nix-daemon", "ollama",
+  "code", "codium", "cursor", "electron", "spotify", "discord", "slack", "telegram-desktop",
+  "vlc", "gimp", "blender", "obs", "nautilus", "dolphin", "thunar", "konsole", "alacritty", "kitty", "tmux", "screen",
 ]);
 
 export function isAegisOwnSourceFile(filePath: string): boolean {
@@ -289,7 +298,7 @@ export function isAegisSelfProcess(proc: { pid?: number; name?: string; exe?: st
   }
   if (
     cmdJoined.includes("/aegis-guard") ||
-    cmdJoined.includes("server.ts") && cmdJoined.includes("tsx") ||
+    (cmdJoined.includes("server.ts") && cmdJoined.includes("tsx")) ||
     cmdJoined.includes("aegis-process-engine") ||
     cmdJoined.includes("aegis-network-observer")
   ) {
@@ -299,13 +308,25 @@ export function isAegisSelfProcess(proc: { pid?: number; name?: string; exe?: st
 }
 
 export function isBenignSystemProcess(proc: { name?: string; exe?: string | null }): boolean {
-  const nameLower = (proc.name || "").toLowerCase();
+  const nameLower = (proc.name || "").toLowerCase().replace(/\.exe$/, "");
   const exeLower = (proc.exe || "").toLowerCase();
-  if (BENIGN_DESKTOP_DAEMONS.has(nameLower) || nameLower.startsWith("gsd-") || nameLower.startsWith("gvfs") || nameLower.startsWith("xdg-")) {
+  if (
+    BENIGN_DESKTOP_DAEMONS.has(nameLower) ||
+    nameLower.startsWith("gsd-") ||
+    nameLower.startsWith("gvfs") ||
+    nameLower.startsWith("xdg-") ||
+    nameLower.startsWith("flatpak-") ||
+    nameLower.startsWith("systemd-") ||
+    nameLower.startsWith("webkit")
+  ) {
     return true;
   }
-  if (exeLower.startsWith("/tmp/.mount_")) {
-    // Legitimate AppImage FUSE mount point
+  if (
+    exeLower.startsWith("/tmp/.mount_") ||
+    exeLower.startsWith("/snap/") ||
+    exeLower.startsWith("/var/lib/flatpak/") ||
+    exeLower.startsWith("/nix/store/")
+  ) {
     return true;
   }
   return false;
@@ -521,13 +542,13 @@ export function scanBytesWithEngine(
     };
   }
 
-  const isSystemTrustedPath = SYSTEM_TRUSTED_EXE_PREFIXES.some((p) => targetLower.startsWith(p));
+  const isSystemTrustedPath = SYSTEM_TRUSTED_EXE_PREFIXES.some((p) => targetLower.replace(/\\/g, "/").startsWith(p.replace(/\\/g, "/")));
 
   // 2. Binary & String Signature Inspection (skip false hits inside benign compressed containers and system libs for generic APIs)
   for (const sig of VIRUS_SIGNATURES) {
     if (sig.id === "AV-001" && format.isBenignCompressed) continue;
-    // Generic libc symbols (e.g. memfd_create in ELF GOT/symtab of gnome-shell/systemd/chromium) should not trigger on OS system binaries
-    if (sig.id === "AV-021" && format.isElf && isSystemTrustedPath) continue;
+    // Generic runtime/API strings (memfd_create, TCPSocket.open, ReflectiveLoader, UPX) should not false-positive on OS/SDK paths
+    if (["AV-001", "AV-016", "AV-020", "AV-021"].includes(sig.id) && isSystemTrustedPath) continue;
     if (format.isBenignCompressed && sig.id !== "AV-000") continue;
 
     if (buf.includes(Buffer.from(sig.pattern, "utf8")) || latin1Content.includes(sig.pattern)) {
@@ -671,6 +692,7 @@ export function scanBytesWithEngine(
         target_path: targetLabel,
         file_path: targetLabel,
         is_infected: false,
+        threat_name: entropy >= 7.8 ? "Heuristic/PackedELF.Dropper" : "Heuristic/ELF.MultiIndicator",
         malware_name: entropy >= 7.8 ? "Heuristic/PackedELF.Dropper" : "Heuristic/ELF.MultiIndicator",
         rule_matched: "HEUR-ELF-001",
         detection_method: "ELF Binary Structure & Entropy Inspection",
@@ -717,15 +739,23 @@ export function scanBytesWithEngine(
   };
 }
 
-export const BROWSER_NAMES = new Set(["firefox", "firefox-bin", "chromium", "chromium-browser", "chrome", "brave", "msedge", "opera"]);
-export const SHELL_NAMES = new Set(["bash", "sh", "dash", "zsh", "fish", "ksh", "ash", "pwsh"]);
+export const BROWSER_NAMES = new Set(["firefox", "firefox-bin", "firefox-esr", "chromium", "chromium-browser", "chrome", "brave", "msedge", "opera", "vivaldi"]);
+export const OFFICE_DOC_NAMES = new Set(["winword", "excel", "powerpnt", "outlook", "soffice", "soffice.bin", "libreoffice", "evince", "okular", "acrobat", "acrord32"]);
+export const SHELL_NAMES = new Set(["bash", "sh", "dash", "zsh", "fish", "ksh", "ash", "pwsh", "powershell", "cmd"]);
 export const DEV_TOOLCHAIN_PROCS = new Set([
   "npm", "npx", "yarn", "pnpm", "bun", "node", "nodejs", "tsx", "vite", "esbuild",
-  "tsc", "eslint", "jest", "vitest", "cargo", "rustc", "go", "git", "pip", "pip3",
-  "ps", "ls", "cat", "head", "tail", "grep", "rg", "find", "awk", "sed", "ss", "ip", "top", "htop",
+  "tsc", "eslint", "jest", "vitest", "cargo", "rustc", "rust-analyzer", "go", "gopls", "git",
+  "pip", "pip3", "pipenv", "poetry", "uv", "java", "javaw", "javac", "mvn", "gradle", "dotnet",
+  "gcc", "g++", "clang", "clangd", "make", "cmake", "ninja", "docker", "kubectl", "helm", "terraform",
+  "playwright", "typescript-language-server", "pyright", "ruff",
+  "ps", "ls", "cat", "head", "tail", "grep", "rg", "find", "awk", "sed", "ss", "ip", "top", "htop", "which",
 ]);
 export const SUSPICIOUS_PATHS = ["/tmp/", "/dev/shm/", "/var/tmp/"];
-export const TRUSTED_REGISTRIES = ["registry.npmjs.org", "pypi.org", "github.com", "crates.io", "nodejs.org"];
+export const TRUSTED_REGISTRIES = [
+  "registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "github.com", "raw.githubusercontent.com",
+  "objects.githubusercontent.com", "crates.io", "static.crates.io", "nodejs.org", "rust-lang.org",
+  "proxy.golang.org", "rubygems.org", "archive.ubuntu.com", "deb.debian.org", "packages.microsoft.com",
+];
 
 export function hasOnlyLoopbackUrls(cmdStr: string): boolean {
   const urls = cmdStr.match(/https?:\/\/[^\s'"`]+/gi) || [];
@@ -776,14 +806,14 @@ export function evaluateProcessRules(
     return null;
   }
 
-  const childName = p.name.toLowerCase();
+  const childName = p.name.toLowerCase().replace(/\.exe$/, "");
   const parent = procByPid.get(p.ppid);
-  const parentName = parent ? parent.name.toLowerCase() : "";
+  const parentName = parent ? parent.name.toLowerCase().replace(/\.exe$/, "") : "";
   const cmdStr = p.cmdline.join(" ").toLowerCase();
   const exeLower = (p.exe || "").toLowerCase();
 
   // Never flag standard inspection utilities reading commands (e.g. grep/ps/tail/aegis server itself)
-  if (["grep", "rg", "ps", "top", "htop", "tail", "head"].includes(childName)) {
+  if (["grep", "rg", "ps", "top", "htop", "tail", "head", "which", "systemctl"].includes(childName)) {
     return null;
   }
 
@@ -818,6 +848,30 @@ export function evaluateProcessRules(
       factors: [{ name: "Interactive Reverse Shell", impact: 85, desc: "Network shell redirection in cmdline" }],
     };
   }
+  // P1 CRITICAL (92-96): Ransomware backup/shadow deletion or credential dumping
+  else if (
+    (cmdStr.includes("vssadmin") && cmdStr.includes("delete") && cmdStr.includes("shadows")) ||
+    (cmdStr.includes("wbadmin") && cmdStr.includes("delete") && cmdStr.includes("catalog")) ||
+    (cmdStr.includes("bcdedit") && cmdStr.includes("recoveryenabled") && cmdStr.includes("no")) ||
+    cmdStr.includes("sekurlsa::logonpasswords") ||
+    (cmdStr.includes("procdump") && cmdStr.includes("lsass")) ||
+    (cmdStr.includes("security") && cmdStr.includes("dump-keychain"))
+  ) {
+    const isCred = cmdStr.includes("lsass") || cmdStr.includes("sekurlsa") || cmdStr.includes("keychain");
+    detected = {
+      rule: isCred ? "ARG-003" : "PAR-015",
+      confidence: "high",
+      risk_score: 95,
+      severity: "critical",
+      reason: isCred
+        ? `Credential access / LSASS or Keychain extraction detected in '${p.name}' (PID ${p.pid}).`
+        : `Ransomware recovery tampering / shadow copy deletion detected in '${p.name}' (PID ${p.pid}).`,
+      mitre_tactic: isCred ? "Credential Access" : "Impact",
+      mitre_technique: isCred ? "OS Credential Dumping (T1003)" : "Inhibit System Recovery (T1490)",
+      flags: [isCred ? "CREDENTIAL_DUMPING" : "SHADOW_RECOVERY_INHIBIT", "P1_CRITICAL"],
+      factors: [{ name: isCred ? "Credential Extraction" : "Recovery Sabotage", impact: 90, desc: cmdStr.slice(0, 100) }],
+    };
+  }
   // P1 CRITICAL (90-100): Confirmed cryptominer signature
   else if (
     (childName.includes("xmrig") || cmdStr.includes(fromChunks(["stratum", "+tcp://"])) || cmdStr.includes("minexmr")) &&
@@ -837,8 +891,26 @@ export function evaluateProcessRules(
       factors: [{ name: "CoinMiner Signature", impact: 80, desc: "Stratum mining pool indicator" }],
     };
   }
-  // P2 HIGH (70-89): Browser spawning interactive shell
-  else if (SHELL_NAMES.has(childName) && BROWSER_NAMES.has(parentName)) {
+  // P2 HIGH (84): Office / Document reader spawning shell or script interpreter (macro malware)
+  else if (OFFICE_DOC_NAMES.has(parentName) && (SHELL_NAMES.has(childName) || ["python", "python3", "wscript", "cscript", "mshta", "perl"].includes(childName))) {
+    detected = {
+      rule: "PAR-003",
+      confidence: "high",
+      risk_score: 86,
+      severity: "high",
+      reason: `Document reader '${parent?.name}' spawned interpreter '${p.name}' — canonical maldoc/macro payload execution.`,
+      mitre_tactic: "Execution",
+      mitre_technique: "User Execution: Malicious File (T1204.002)",
+      flags: ["MALDOC_INTERPRETER_SPAWN", "P2_HIGH"],
+      factors: [{ name: "Document Child Shell/Script", impact: 75, desc: `${parentName} -> ${childName}` }],
+    };
+  }
+  // P2 HIGH (70-89): Browser spawning interactive shell (ignore benign browser launcher checks like xdg-open/which)
+  else if (
+    SHELL_NAMES.has(childName) &&
+    BROWSER_NAMES.has(parentName) &&
+    !/^(sh|bash|dash)\s+-c\s+["']?(which|command -v|xdg-open|xdg-settings)\b/.test(cmdStr)
+  ) {
     detected = {
       rule: "PAR-001",
       confidence: "high",
@@ -900,6 +972,57 @@ export function evaluateProcessRules(
         factors: [{ name: "Local Decode Utility", impact: 18, desc: "Single low-risk indicator without external fetch" }],
       };
     }
+  }
+  // P1 CRITICAL (90-95): Cross-platform LOLBin / LD_PRELOAD / DYLD / Container Escape / Encoded C2 cradle
+  else if (
+    !DEV_TOOLCHAIN_PROCS.has(childName) &&
+    (
+      /(ld_preload|dyld_insert_libraries)=\/(dev\/shm|tmp\/\.|var\/tmp\/)/.test(cmdStr) ||
+      (cmdStr.includes("nsenter") && cmdStr.includes("--target 1")) ||
+      cmdStr.includes("notify_on_release") ||
+      (cmdStr.includes("certutil") && cmdStr.includes("-urlcache") && /https?:\/\//.test(cmdStr)) ||
+      (cmdStr.includes("mshta") && (/https?:\/\//.test(cmdStr) || cmdStr.includes("javascript:"))) ||
+      (cmdStr.includes("rundll32") && cmdStr.includes("javascript:")) ||
+      ((cmdStr.includes("-enc ") || cmdStr.includes("-encodedcommand")) &&
+        (cmdStr.includes("iwr ") || cmdStr.includes("irm ") || cmdStr.includes("invoke-webrequest") || cmdStr.includes("downloadstring")))
+    )
+  ) {
+    detected = {
+      rule: "PAR-013",
+      confidence: "high",
+      risk_score: 92,
+      severity: "critical",
+      reason: `Living-off-the-land, linker hijack, or container escape cradle detected in '${p.name}' (PID ${p.pid}).`,
+      mitre_tactic: "Defense Evasion",
+      mitre_technique: "Signed Binary Proxy Execution (T1218)",
+      flags: ["LOLBIN_C2_CRADLE", "P1_CRITICAL"],
+      factors: [{ name: "LOLBin / Hijack / Escape", impact: 82, desc: "Suspicious proxy execution, volatile preload, or host escape" }],
+    };
+  }
+  // P2 HIGH (80-86): Persistence drop or macOS AppleScript credential phishing
+  else if (
+    !DEV_TOOLCHAIN_PROCS.has(childName) &&
+    (
+      (childName === "osascript" &&
+        cmdStr.includes("display dialog") &&
+        (cmdStr.includes("password") || cmdStr.includes("administrator privileges")) &&
+        (cmdStr.includes("http") || cmdStr.includes("do shell script") || cmdStr.includes("curl"))) ||
+      (hasExternalRemoteFetch(cmdStr) &&
+        (/(\/library\/launchagents\/|\/library\/launchdaemons\/|\/etc\/systemd\/system\/|\/etc\/cron)/.test(cmdStr) ||
+          /&&\s*chmod\s+\+x\b/.test(cmdStr)))
+    )
+  ) {
+    detected = {
+      rule: "PAR-014",
+      confidence: "high",
+      risk_score: 84,
+      severity: "high",
+      reason: `Persistence dropper or credential phishing behavior detected in '${p.name}' (PID ${p.pid}).`,
+      mitre_tactic: "Persistence",
+      mitre_technique: "Boot or Logon Autostart Execution (T1547)",
+      flags: ["PERSISTENCE_OR_PHISH_DROP", "P2_HIGH"],
+      factors: [{ name: "Persistence / Credential Trap", impact: 72, desc: "Drops/executes external payload into autostart or phishing prompt" }],
+    };
   }
   // P2 HIGH: Deleted executable ONLY if residing inside /tmp, /dev/shm, or /var/tmp (never normal OS/app updates or AppImage mounts)
   else if (
@@ -972,23 +1095,30 @@ export function evaluateCommandDryRun(
     mitre_technique = "Deobfuscate/Decode Files (T1027)";
   }
 
-  if (cmdStr.includes("curl") || cmdStr.includes("wget") || cmdStr.includes("downloadstring")) {
+  if (cmdStr.includes("curl") || cmdStr.includes("wget") || cmdStr.includes("downloadstring") || /\biwr\b|\birm\b/.test(cmdStr)) {
     const isLoopback = hasOnlyLoopbackUrls(cmdStr) && (!dest || dest === "127.0.0.1" || dest === "localhost" || dest === "::1");
     const fromTrusted = TRUSTED_REGISTRIES.some((r) => dest.includes(r) || cmdStr.includes(r));
     if (isLoopback) {
       flags.push("LOCAL_LOOPBACK_HTTP");
       factors.push({ name: "Loopback API Call", impact: 0, desc: "Localhost IPC/health check (no external ingress)" });
-    } else if (fromTrusted && !webParents.includes(parentName)) {
+    } else if (fromTrusted && !webParents.includes(parentName) && !hasShellPipe) {
       risk += 5;
       flags.push("DEV_REGISTRY_FETCH");
       factors.push({ name: "Trusted Package Registry Fetch", impact: 5, desc: `Approved registry destination (${dest || "npmjs/github"})` });
     } else {
-      risk += 28;
-      if (primaryRule === "BASELINE") primaryRule = "NET-001";
+      const pipeBonus = hasShellPipe ? 52 : 0;
+      const ingressPts = 28 + pipeBonus;
+      risk += ingressPts;
+      if (primaryRule === "BASELINE") primaryRule = hasShellPipe ? "PAR-013" : "NET-001";
       flags.push("INGRESS_TRANSFER");
-      factors.push({ name: "External Ingress Tool", impact: 28, desc: "Downloads payload from unverified external host" });
-      mitre_tactic = "Command and Control";
-      mitre_technique = "Ingress Tool Transfer (T1105)";
+      if (hasShellPipe) flags.push("REMOTE_PIPE_EXEC");
+      factors.push({
+        name: hasShellPipe ? "Remote Script Pipe Execution" : "External Ingress Tool",
+        impact: ingressPts,
+        desc: hasShellPipe ? "Downloads external resource and pipes directly to shell/interpreter" : "Downloads payload from unverified external host",
+      });
+      mitre_tactic = hasShellPipe ? "Execution" : "Command and Control";
+      mitre_technique = hasShellPipe ? "Command and Scripting Interpreter (T1059)" : "Ingress Tool Transfer (T1105)";
     }
   }
 
@@ -997,6 +1127,32 @@ export function evaluateCommandDryRun(
     primaryRule = "PATH-001";
     flags.push("EPHEMERAL_HIDDEN_DROP");
     factors.push({ name: "Ephemeral/Hidden Drop Path", impact: 35, desc: "Targets volatile /dev/shm or hidden /tmp dotfile" });
+  }
+
+  if (
+    (cmdStr.includes("vssadmin") && cmdStr.includes("delete") && cmdStr.includes("shadows")) ||
+    (cmdStr.includes("wbadmin") && cmdStr.includes("delete") && cmdStr.includes("catalog")) ||
+    (cmdStr.includes("bcdedit") && cmdStr.includes("recoveryenabled") && cmdStr.includes("no"))
+  ) {
+    risk += 85;
+    primaryRule = "PAR-015";
+    flags.push("SHADOW_RECOVERY_INHIBIT");
+    factors.push({ name: "Ransomware Recovery Sabotage", impact: 85, desc: "Attempts to delete volume shadow copies or disable recovery" });
+    mitre_tactic = "Impact";
+    mitre_technique = "Inhibit System Recovery (T1490)";
+  }
+
+  if (
+    cmdStr.includes("sekurlsa::logonpasswords") ||
+    (cmdStr.includes("procdump") && cmdStr.includes("lsass")) ||
+    (cmdStr.includes("security") && cmdStr.includes("dump-keychain"))
+  ) {
+    risk += 82;
+    primaryRule = "ARG-003";
+    flags.push("CREDENTIAL_DUMPING");
+    factors.push({ name: "Credential Access Tooling", impact: 82, desc: "LSASS memory dump or OS keychain extraction command" });
+    mitre_tactic = "Credential Access";
+    mitre_technique = "OS Credential Dumping (T1003)";
   }
 
   if (cmdStr.includes("xmrig") || cmdStr.includes(fromChunks(["stra", "tum+tcp"])) || cmdStr.includes("minexmr")) {
@@ -1029,11 +1185,44 @@ export function evaluateCommandDryRun(
     factors.push({ name: "Reverse Shell", impact: 85, desc: "Interactive remote shell redirection" });
   }
 
-  if (webParents.includes(parentName) && (scriptInterpreters.has(procName) || procName === "curl" || procName === "wget")) {
+  if (
+    /(ld_preload|dyld_insert_libraries)=\/(dev\/shm|tmp\/\.|var\/tmp\/)/.test(cmdStr) ||
+    (cmdStr.includes("nsenter") && cmdStr.includes("--target 1")) ||
+    cmdStr.includes("notify_on_release") ||
+    (cmdStr.includes("certutil") && cmdStr.includes("-urlcache") && /https?:\/\//.test(cmdStr)) ||
+    (cmdStr.includes("mshta") && (/https?:\/\//.test(cmdStr) || cmdStr.includes("javascript:"))) ||
+    (cmdStr.includes("rundll32") && cmdStr.includes("javascript:"))
+  ) {
+    risk += 72;
+    primaryRule = "PAR-013";
+    flags.push("LOLBIN_C2_CRADLE");
+    factors.push({ name: "LOLBin / Preload / Escape", impact: 72, desc: "Proxy execution, volatile preload hijack, or container escape" });
+    mitre_tactic = "Defense Evasion";
+    mitre_technique = "Signed Binary Proxy Execution (T1218)";
+  }
+
+  if (
+    (cmdStr.includes("osascript") &&
+      cmdStr.includes("display dialog") &&
+      (cmdStr.includes("password") || cmdStr.includes("administrator privileges")) &&
+      (cmdStr.includes("http") || cmdStr.includes("do shell script") || cmdStr.includes("curl"))) ||
+    (hasExternalRemoteFetch(cmdStr, dest) &&
+      (/(\/library\/launchagents\/|\/library\/launchdaemons\/|\/etc\/systemd\/system\/|\/etc\/cron)/.test(cmdStr) ||
+        /&&\s*chmod\s+\+x\b/.test(cmdStr)))
+  ) {
+    risk += 55;
+    if (primaryRule === "BASELINE" || primaryRule === "NET-001") primaryRule = "PAR-014";
+    flags.push("PERSISTENCE_OR_PHISH_DROP");
+    factors.push({ name: "Persistence / Credential Trap", impact: 55, desc: "Autostart drop or credential phishing prompt" });
+    mitre_tactic = "Persistence";
+    mitre_technique = "Boot or Logon Autostart Execution (T1547)";
+  }
+
+  if ((webParents.includes(parentName) || OFFICE_DOC_NAMES.has(parentName)) && (scriptInterpreters.has(procName) || procName === "curl" || procName === "wget")) {
     risk += 35;
-    if (primaryRule === "BASELINE") primaryRule = "PAR-001";
+    if (primaryRule === "BASELINE") primaryRule = OFFICE_DOC_NAMES.has(parentName) ? "PAR-003" : "PAR-001";
     flags.push("SUSPICIOUS_PARENTAGE");
-    factors.push({ name: "Web/Browser Parentage", impact: 35, desc: `${parentName} (UID ${uid}) spawned ${procName}` });
+    factors.push({ name: "Web/Office Parentage", impact: 35, desc: `${parentName} (UID ${uid}) spawned ${procName}` });
   }
 
   const intelHit = dest ? matchThreatIntel(dest, threatIntelFeed) : null;
@@ -1048,7 +1237,7 @@ export function evaluateCommandDryRun(
     });
   }
 
-  if (DEV_TOOLCHAIN_PROCS.has(procName) && risk <= 15) {
+  if ((DEV_TOOLCHAIN_PROCS.has(procName) || ["systemctl", "journalctl", "apt", "dnf", "pacman", "brew"].includes(procName)) && risk <= 15) {
     risk = 5;
     primaryRule = "DEV-SAFE";
     flags.push("DEV_BENIGN");
@@ -1173,3 +1362,466 @@ export function scanProcessForMalware(
 
   return null;
 }
+
+// ── Deep Link & URL Security Analyzer ─────────────────────────────────────────
+
+export interface UrlFactor {
+  name: string;
+  impact: number;
+  desc: string;
+}
+
+export interface UrlAnalysisResult {
+  input: string;
+  normalized_url: string;
+  scheme: string;
+  host: string;
+  port: number | null;
+  path: string;
+  tld: string;
+  is_valid: boolean;
+  risk_score: number;
+  verdict: "SAFE" | "LOW_RISK" | "SUSPICIOUS" | "MALICIOUS" | "CRITICAL";
+  severity: "informational" | "low" | "medium" | "high" | "critical";
+  category: string;
+  mitre_technique: string;
+  flags: string[];
+  factors: UrlFactor[];
+  threat_intel_match: ThreatIntelEntryInput | null;
+  brand_impersonation: string | null;
+  punycode_decoded: string | null;
+  entropy: number;
+  recommendation: string;
+  explanation: string;
+}
+
+const URL_SHORTENERS = new Set([
+  "bit.ly", "tinyurl.com", "t.co", "is.gd", "rebrand.ly", "cutt.ly",
+  "shorturl.at", "rb.gy", "ow.ly", "goo.gl", "v.gd", "s.id", "tiny.cc",
+]);
+
+const HIGH_RISK_TLDS = new Set([
+  "zip", "mov", "tk", "ml", "ga", "cf", "gq", "top", "xyz", "click",
+  "work", "support", "cam", "loan", "country", "icu", "rest", "bar", "bad", "monster",
+]);
+
+const EXECUTABLE_URL_EXTS = [
+  ".exe", ".msi", ".ps1", ".bat", ".cmd", ".vbs", ".hta", ".scr",
+  ".apk", ".sh", ".elf", ".dmg", ".pkg", ".iso", ".lnk", ".jar",
+];
+
+const OFFICIAL_BRAND_DOMAINS: Record<string, string[]> = {
+  paypal: ["paypal.com", "paypalobjects.com"],
+  microsoft: ["microsoft.com", "live.com", "microsoftonline.com", "office.com", "azure.com", "windows.com"],
+  apple: ["apple.com", "icloud.com"],
+  google: ["google.com", "googleapis.com", "gstatic.com", "youtube.com", "gmail.com"],
+  amazon: ["amazon.com", "aws.amazon.com", "amzn.to"],
+  netflix: ["netflix.com"],
+  github: ["github.com", "githubusercontent.com", "github.io"],
+  metamask: ["metamask.io"],
+  coinbase: ["coinbase.com"],
+  binance: ["binance.com", "binance.us"],
+  cloudflare: ["cloudflare.com", "pages.dev", "workers.dev"],
+  dropbox: ["dropbox.com"],
+  docusign: ["docusign.com", "docusign.net"],
+  telegram: ["telegram.org", "t.me"],
+  discord: ["discord.com", "discord.gg", "discordapp.com"],
+};
+
+const KNOWN_SAFE_ROOT_DOMAINS = new Set([
+  "github.com", "githubusercontent.com", "google.com", "microsoft.com", "apple.com",
+  "npmjs.org", "pypi.org", "crates.io", "mozilla.org", "wikipedia.org",
+  "cloudflare.com", "debian.org", "ubuntu.com", "archlinux.org", "nodejs.org",
+  "rust-lang.org", "go.dev", "docker.com", "kernel.org",
+]);
+
+const CLOUD_METADATA_HOSTS = new Set([
+  "169.254.169.254", "metadata.google.internal", "100.100.100.200", "fd00:ec2::254",
+]);
+
+const SUSPICIOUS_C2_PORTS = new Set([4444, 4445, 1337, 31337, 6666, 6667, 8888, 9001, 5555]);
+
+function calcStringEntropy(s: string): number {
+  if (!s) return 0;
+  const counts = new Map<string, number>();
+  for (const ch of s) counts.set(ch, (counts.get(ch) || 0) + 1);
+  let h = 0;
+  for (const c of counts.values()) {
+    const p = c / s.length;
+    h -= p * Math.log2(p);
+  }
+  return Number(h.toFixed(3));
+}
+
+function normalizeHomoglyphs(input: string): string {
+  const map: Record<string, string> = {
+    "0": "o", "1": "l", "3": "e", "5": "s", "@": "a", "$": "s",
+    "\u0430": "a", "\u0435": "e", "\u0456": "i", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x", "\u0443": "y",
+    "\u03b1": "a", "\u03b5": "e", "\u03bf": "o", "\u03c1": "p",
+  };
+  let out = "";
+  for (const ch of input.toLowerCase()) {
+    out += map[ch] || ch;
+  }
+  return out.replace(/rn/g, "m").replace(/vv/g, "w");
+}
+
+function levenshteinDist(a: string, b: string): number {
+  const dp: number[][] = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+  for (let i = 0; i <= a.length; i++) dp[i][0] = i;
+  for (let j = 0; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+    }
+  }
+  return dp[a.length][b.length];
+}
+
+export function refangUrlString(raw: string): string {
+  let s = (raw || "").trim();
+  s = s.replace(/^hxxps:\/\//i, "https://").replace(/^hxxp:\/\//i, "http://");
+  s = s.replace(/\[\.\]/g, ".").replace(/\(\.\)/g, ".").replace(/\[:\]/g, ":");
+  return s;
+}
+
+export function analyzeUrlOrLink(
+  rawInput: string,
+  threatIntelFeed: ThreatIntelEntryInput[] = []
+): UrlAnalysisResult {
+  const trimmed = (rawInput || "").trim();
+  const refanged = refangUrlString(trimmed);
+  const factors: UrlFactor[] = [];
+  const flags: string[] = [];
+  let score = 0;
+
+  const lowerRaw = refanged.toLowerCase();
+  if (lowerRaw.startsWith("javascript:") || lowerRaw.startsWith("vbscript:") || lowerRaw.startsWith("data:text/html")) {
+    return {
+      input: rawInput,
+      normalized_url: refanged,
+      scheme: lowerRaw.split(":")[0],
+      host: "(inline-script-uri)",
+      port: null,
+      path: "",
+      tld: "",
+      is_valid: true,
+      risk_score: 92,
+      verdict: "CRITICAL",
+      severity: "critical",
+      category: "ScriptInjectionURI",
+      mitre_technique: "Phishing / Drive-by Script Execution (T1189)",
+      flags: ["DANGEROUS_URI_SCHEME"],
+      factors: [{ name: "Executable URI Scheme", impact: 92, desc: `Scheme '${lowerRaw.split(":")[0]}:' can execute arbitrary script in browsers` }],
+      threat_intel_match: null,
+      brand_impersonation: null,
+      punycode_decoded: null,
+      entropy: calcStringEntropy(refanged),
+      recommendation: "Block link immediately; never open inline executable javascript/data URI schemes.",
+      explanation: "Dangerous inline URI scheme detected targeting browser/client script execution.",
+    };
+  }
+
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(refanged) ? refanged : `https://${refanged}`;
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    return {
+      input: rawInput,
+      normalized_url: refanged,
+      scheme: "",
+      host: "",
+      port: null,
+      path: "",
+      tld: "",
+      is_valid: false,
+      risk_score: 0,
+      verdict: "SAFE",
+      severity: "informational",
+      category: "InvalidURL",
+      mitre_technique: "None",
+      flags: ["INVALID_SYNTAX"],
+      factors: [],
+      threat_intel_match: null,
+      brand_impersonation: null,
+      punycode_decoded: null,
+      entropy: 0,
+      recommendation: "Enter a valid URL, domain, or IP link (e.g. https://example.com/path).",
+      explanation: "Input could not be parsed as a valid URL or hostname.",
+    };
+  }
+
+  const scheme = parsed.protocol.replace(":", "").toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const port = parsed.port ? Number(parsed.port) : null;
+  const fullPath = `${parsed.pathname}${parsed.search}`.toLowerCase();
+  const labels = host.split(".").filter(Boolean);
+  const tld = labels.length >= 2 && net.isIP(host) === 0 ? labels[labels.length - 1] : "";
+  const rootDomain = labels.length >= 2 ? labels.slice(-2).join(".") : host;
+  const hostEntropy = calcStringEntropy(host.replace(/\./g, ""));
+
+  // 1. Threat Intel match on URL or host/subdomain
+  let tiHit: ThreatIntelEntryInput | null = matchThreatIntel(refanged, threatIntelFeed) || matchThreatIntel(host, threatIntelFeed);
+  if (!tiHit && labels.length > 2) {
+    for (let i = 1; i < labels.length - 1; i++) {
+      const sub = labels.slice(i).join(".");
+      const hit = matchThreatIntel(sub, threatIntelFeed);
+      if (hit) {
+        tiHit = hit;
+        break;
+      }
+    }
+  }
+  if (tiHit) {
+    score += 85;
+    flags.push("THREAT_INTEL_HIT");
+    factors.push({
+      name: "Threat Intelligence Match",
+      impact: 85,
+      desc: `Matched known ${tiHit.threat_type} IOC '${tiHit.ioc}' in ${tiHit.feed} feed (${tiHit.confidence}% conf)`,
+    });
+  }
+
+  // 2. Cloud Metadata SSRF
+  if (CLOUD_METADATA_HOSTS.has(host)) {
+    score += 82;
+    flags.push("CLOUD_METADATA_SSRF");
+    factors.push({ name: "Cloud Metadata SSRF Target", impact: 82, desc: `Targets instance metadata endpoint '${host}'` });
+  }
+
+  // 3. Credential @ Userinfo Spoofing (e.g., https://apple.com@evil.xyz)
+  if (parsed.username || parsed.password || /https?:\/\/[^/]*@/i.test(withScheme)) {
+    score += 58;
+    flags.push("USERINFO_SPOOFING");
+    factors.push({ name: "Credential Trap (@ Spoof)", impact: 58, desc: "URL contains '@' userinfo before host to disguise destination domain" });
+  }
+
+  // 4. Raw IP or Obfuscated Integer/Hex IP
+  const isIpHost = net.isIP(host) !== 0;
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  const isObfuscatedNumericIp = /^0x[0-9a-f]+$|^\d{8,12}$|^0[0-7]+\./.test(host);
+  if (isObfuscatedNumericIp) {
+    score += 55;
+    flags.push("OBFUSCATED_IP_HOST");
+    factors.push({ name: "Obfuscated Numeric/Hex IP", impact: 55, desc: `Hex/dword/octal host '${host}' evades naive URL filters` });
+  } else if (isIpHost && !isLoopback && !CLOUD_METADATA_HOSTS.has(host)) {
+    score += 36;
+    flags.push("RAW_IP_HOST");
+    factors.push({ name: "Direct IP Host", impact: 36, desc: `Link uses raw IP '${host}' instead of verifiable domain` });
+  }
+
+  // 5. Punycode / IDN Homograph & Mixed Script Detection
+  let punyDecoded: string | null = null;
+  if (host.includes("xn--")) {
+    try {
+      const modUrl = domainToUnicode(host);
+      punyDecoded = modUrl && modUrl !== host ? modUrl : host;
+    } catch {
+      punyDecoded = host;
+    }
+    const hasCyrillicOrGreek = /[\u0370-\u03FF\u0400-\u04FF]/.test(punyDecoded || "");
+    const hasLatin = /[a-z]/i.test(punyDecoded || "");
+    if (hasCyrillicOrGreek && hasLatin) {
+      score += 64;
+      flags.push("HOMOGRAPH_MIXED_SCRIPT");
+      factors.push({ name: "Mixed-Script Homograph Attack", impact: 64, desc: `IDN '${punyDecoded}' mixes Latin & Cyrillic/Greek glyphs` });
+    } else {
+      score += 28;
+      flags.push("IDN_PUNYCODE");
+      factors.push({ name: "Punycode Internationalized Domain", impact: 28, desc: `Domain encodes IDN '${punyDecoded || host}'` });
+    }
+  }
+
+  // 6. Brand Impersonation / Lookalike Check
+  let impersonatedBrand: string | null = null;
+  const checkHostUnicode = (punyDecoded || host).toLowerCase();
+  const skeletonHost = normalizeHomoglyphs(checkHostUnicode);
+  for (const [brand, officialList] of Object.entries(OFFICIAL_BRAND_DOMAINS)) {
+    const isOfficial = officialList.some((off) => host === off || host.endsWith(`.${off}`));
+    if (isOfficial) continue;
+
+    if (skeletonHost.includes(brand)) {
+      impersonatedBrand = brand;
+      score += 48;
+      flags.push("BRAND_IMPERSONATION");
+      factors.push({ name: "Brand Impersonation Lure", impact: 48, desc: `Impersonates '${brand}' on unofficial domain '${host}'` });
+      break;
+    }
+    const mainLabel = (labels.length >= 2 ? labels[labels.length - 2] : host) || "";
+    const skelLabel = normalizeHomoglyphs(mainLabel);
+    if (skelLabel.length >= 5 && Math.abs(skelLabel.length - brand.length) <= 1 && levenshteinDist(skelLabel, brand) === 1) {
+      impersonatedBrand = brand;
+      score += 50;
+      flags.push("TYPOSQUAT_HOMOGLYPH");
+      factors.push({ name: "Brand Typosquat / Homoglyph", impact: 50, desc: `Label '${mainLabel}' mimics '${brand}' via lookalike characters` });
+      break;
+    }
+  }
+
+  // 7. Darknet & High-Risk TLD
+  if (tld === "onion") {
+    score += 55;
+    flags.push("DARKNET_ONION");
+    factors.push({ name: "Tor Hidden Service", impact: 55, desc: "Destination resolves over .onion darknet routing" });
+  } else if (tld && HIGH_RISK_TLDS.has(tld)) {
+    score += 24;
+    flags.push("HIGH_RISK_TLD");
+    factors.push({ name: "High-Abuse Top-Level Domain", impact: 24, desc: `TLD '.${tld}' carries elevated phishing/malware abuse density` });
+  }
+
+  // 8. URL Shortener
+  if (URL_SHORTENERS.has(host) || URL_SHORTENERS.has(rootDomain)) {
+    score += 22;
+    flags.push("URL_SHORTENER");
+    factors.push({ name: "Redirect Shortener", impact: 22, desc: `Shortener '${rootDomain}' obscures true final landing destination` });
+  }
+
+  // 9. Executable Payload / Double Extension in Path
+  const pathClean = parsed.pathname.toLowerCase();
+  const hasDoubleExt = DOUBLE_EXT_MASQUERADES.some((ext) => pathClean.endsWith(ext));
+  const hasExecExt = EXECUTABLE_URL_EXTS.some((ext) => pathClean.endsWith(ext));
+  if (hasDoubleExt) {
+    score += 58;
+    flags.push("DOUBLE_EXT_PAYLOAD_URL");
+    factors.push({ name: "Double-Extension Payload Lure", impact: 58, desc: `Path '${parsed.pathname}' disguises executable with decoy document extension` });
+  } else if (hasExecExt && !KNOWN_SAFE_ROOT_DOMAINS.has(rootDomain)) {
+    score += 34;
+    flags.push("EXECUTABLE_PAYLOAD_LINK");
+    factors.push({ name: "Direct Binary/Script Download", impact: 34, desc: `Path serves executable/script target '${parsed.pathname}'` });
+  }
+
+  // 10. Insecure HTTP + Credential Lure Keywords
+  const hasPhishLure = /(\/login|\/signin|\/verify|\/wallet|\/seed|\/auth|\/reset-password|\/webscr|update-security)/.test(fullPath);
+  if (scheme === "http" && !isLoopback) {
+    score += hasPhishLure ? 32 : 12;
+    flags.push(hasPhishLure ? "CLEARTEXT_CREDENTIAL_LURE" : "CLEARTEXT_HTTP");
+    factors.push({
+      name: hasPhishLure ? "Unencrypted Phishing Lure" : "Unencrypted HTTP Transport",
+      impact: hasPhishLure ? 32 : 12,
+      desc: hasPhishLure ? "Cleartext HTTP link containing login/wallet verification keywords" : "Traffic lacks TLS encryption",
+    });
+  } else if (hasPhishLure && (flags.includes("HIGH_RISK_TLD") || flags.includes("RAW_IP_HOST") || impersonatedBrand)) {
+    score += 18;
+    flags.push("CREDENTIAL_HARVEST_PATH");
+    factors.push({ name: "Credential Harvest Path", impact: 18, desc: "Suspicious domain combines authentication/wallet lure path" });
+  }
+
+  // 11. Heavy %XX Obfuscation, Subdomain Nesting, High Entropy, C2 Port
+  const pctCount = (refanged.match(/%[0-9a-f]{2}/gi) || []).length;
+  if (pctCount >= 6) {
+    score += 20;
+    flags.push("HEAVY_PERCENT_ENCODING");
+    factors.push({ name: "Heavy URL Encoding", impact: 20, desc: `Contains ${pctCount} encoded hex octets obscuring payload/target` });
+  }
+  if (!isIpHost && labels.length >= 5) {
+    score += 18;
+    flags.push("DEEP_SUBDOMAIN_CHAIN");
+    factors.push({ name: "Deep Subdomain Nesting", impact: 18, desc: `${labels.length} domain labels often used to spoof brand hierarchy` });
+  }
+  if (!isIpHost && hostEntropy >= 3.85 && !KNOWN_SAFE_ROOT_DOMAINS.has(rootDomain)) {
+    score += 24;
+    flags.push("HIGH_HOST_ENTROPY");
+    factors.push({ name: "High Hostname Entropy (DGA)", impact: 24, desc: `Hostname entropy ${hostEntropy}/5.0 suggests algorithmic/DGA domain` });
+  }
+  if (port && SUSPICIOUS_C2_PORTS.has(port)) {
+    score += 40;
+    flags.push("NONSTANDARD_C2_PORT");
+    factors.push({ name: "Non-Standard C2 Port", impact: 40, desc: `Connects over commonly abused C2 port :${port}` });
+  }
+
+  // 12. Known Safe HTTPS Domain Calibration
+  if (
+    KNOWN_SAFE_ROOT_DOMAINS.has(rootDomain) &&
+    scheme === "https" &&
+    !flags.includes("USERINFO_SPOOFING") &&
+    !flags.includes("THREAT_INTEL_HIT") &&
+    !hasDoubleExt
+  ) {
+    score = Math.max(0, score - 20);
+    flags.push("TRUSTED_KNOWN_DOMAIN");
+    factors.push({ name: "Verified Official Domain", impact: -20, desc: `Authenticated HTTPS destination under '${rootDomain}'` });
+  }
+
+  const finalScore = Math.min(100, Math.max(0, score));
+  const verdict: UrlAnalysisResult["verdict"] =
+    finalScore >= 80
+      ? "CRITICAL"
+      : finalScore >= 60
+      ? "MALICIOUS"
+      : finalScore >= 30
+      ? "SUSPICIOUS"
+      : finalScore >= 12
+      ? "LOW_RISK"
+      : "SAFE";
+  const severity: UrlAnalysisResult["severity"] =
+    finalScore >= 80
+      ? "critical"
+      : finalScore >= 60
+      ? "high"
+      : finalScore >= 30
+      ? "medium"
+      : finalScore >= 12
+      ? "low"
+      : "informational";
+
+  const category = tiHit
+    ? `ThreatIntel/${tiHit.threat_type}`
+    : flags.includes("CLOUD_METADATA_SSRF")
+    ? "CloudMetadataSSRF"
+    : flags.includes("HOMOGRAPH_MIXED_SCRIPT") || impersonatedBrand
+    ? "CredentialPhishing"
+    : flags.includes("DOUBLE_EXT_PAYLOAD_URL") || flags.includes("EXECUTABLE_PAYLOAD_LINK")
+    ? "MalwareDropperURL"
+    : finalScore >= 30
+    ? "SuspiciousLink"
+    : "CleanDestination";
+
+  const mitre_technique =
+    impersonatedBrand || flags.includes("HOMOGRAPH_MIXED_SCRIPT")
+      ? "Phishing: Spearphishing Link (T1566.002)"
+      : flags.includes("EXECUTABLE_PAYLOAD_LINK") || flags.includes("DOUBLE_EXT_PAYLOAD_URL")
+      ? "Ingress Tool Transfer (T1105)"
+      : flags.includes("CLOUD_METADATA_SSRF")
+      ? "Steal Application Access Token (T1528)"
+      : "Application Layer Protocol (T1071.001)";
+
+  const recommendation =
+    finalScore >= 60
+      ? "BLOCK & DO NOT OPEN: High-confidence phishing, dropper, or Threat Intel C2 link."
+      : finalScore >= 30
+      ? "CAUTION: Verify destination identity in sandbox before opening or downloading."
+      : "Destination passes URL reputation, homograph, entropy, and Threat Intel checks.";
+
+  const explanation =
+    factors.length > 0
+      ? `Analyzed '${host}' (${scheme.toUpperCase()}) with ${factors.length} heuristic/reputation signal(s). Risk score: ${finalScore}/100.`
+      : `No malicious URL indicators detected for '${host}'.`;
+
+  return {
+    input: rawInput,
+    normalized_url: refanged,
+    scheme,
+    host,
+    port,
+    path: parsed.pathname || "/",
+    tld,
+    is_valid: true,
+    risk_score: finalScore,
+    verdict,
+    severity,
+    category,
+    mitre_technique,
+    flags,
+    factors,
+    threat_intel_match: tiHit,
+    brand_impersonation: impersonatedBrand,
+    punycode_decoded: punyDecoded,
+    entropy: hostEntropy,
+    recommendation,
+    explanation,
+  };
+}
+

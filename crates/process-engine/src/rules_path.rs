@@ -29,19 +29,26 @@ const OBFUSCATION_PATTERNS: &[&str] = &[
 const BENIGN_DESKTOP_DAEMONS: &[&str] = &[
     "gnome-shell", "gnome-session", "gnome-session-binary", "gnome-session-ctl",
     "gnome-keyring-daemon", "gnome-terminal-server", "mutter", "xwayland", "xorg",
-    "kwin_x11", "kwin_wayland", "plasmashell", "kded5", "kded6",
+    "kwin_x11", "kwin_wayland", "plasmashell", "kded5", "kded6", "kglobalaccel",
     "systemd", "systemd-journald", "systemd-udevd", "systemd-logind", "systemd-resolved",
     "dbus-daemon", "dbus-broker", "dbus-launch",
     "pipewire", "pipewire-pulse", "wireplumber", "pulseaudio",
     "gdm", "gdm3", "gdm-session-worker", "sddm", "lightdm", "polkitd",
     "at-spi-bus-launcher", "at-spi2-registryd", "dconf-service", "ibus-daemon",
+    "flatpak-dbus-proxy", "flatpak-portal", "snapd", "packagekitd", "fwupd", "upowerd", "udisksd",
+    "networkmanager", "wpa_supplicant", "avahi-daemon", "cupsd", "bluetoothd", "thermald",
+    "dockerd", "containerd", "containerd-shim", "containerd-shim-runc-v2", "podman", "conmon",
+    "sshd", "cron", "crond", "nix-daemon", "ollama",
+    "code", "codium", "cursor", "electron", "spotify", "discord", "slack", "telegram-desktop",
+    "vlc", "gimp", "blender", "obs", "nautilus", "dolphin", "thunar", "konsole", "alacritty", "kitty", "tmux", "screen",
 ];
 
 fn is_exempt_proc(proc: &ProcInfo) -> bool {
     if proc.pid == std::process::id() {
         return true;
     }
-    let name_lower = proc.name.to_lowercase();
+    let raw_name = proc.name.to_lowercase();
+    let name_lower = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
     let exe_lower = proc.exe.as_deref().unwrap_or("").to_lowercase();
     if name_lower.contains("aegis-guard")
         || name_lower.contains("aegis_guard")
@@ -50,14 +57,21 @@ fn is_exempt_proc(proc: &ProcInfo) -> bool {
         || name_lower.contains("aegis-installer")
         || exe_lower.contains("aegis-guard")
         || exe_lower.contains("aegis-process-engine")
+        || exe_lower.contains("aegis-network-observer")
         || exe_lower.starts_with("/tmp/.mount_")
+        || exe_lower.starts_with("/snap/")
+        || exe_lower.starts_with("/var/lib/flatpak/")
+        || exe_lower.starts_with("/nix/store/")
     {
         return true;
     }
-    if BENIGN_DESKTOP_DAEMONS.contains(&name_lower.as_str())
+    if BENIGN_DESKTOP_DAEMONS.contains(&name_lower)
         || name_lower.starts_with("gsd-")
         || name_lower.starts_with("gvfs")
         || name_lower.starts_with("xdg-")
+        || name_lower.starts_with("flatpak-")
+        || name_lower.starts_with("systemd-")
+        || name_lower.starts_with("webkit")
     {
         return true;
     }
@@ -91,7 +105,11 @@ impl PathRuleEngine {
             return None;
         }
         let name_lower = proc.name.to_lowercase();
-        if matches!(name_lower.as_str(), "node"|"tsx"|"vite"|"npm"|"npx"|"cargo"|"go"|"pip"|"pip3"|"esbuild"|"rustc"|"gcc") {
+        if matches!(
+            name_lower.as_str(),
+            "node"|"tsx"|"vite"|"npm"|"npx"|"yarn"|"pnpm"|"bun"|"cargo"|"go"|"pip"|"pip3"|
+            "esbuild"|"rustc"|"gcc"|"g++"|"clang"|"make"|"cmake"|"python"|"python3"|"java"|"playwright"
+        ) {
             return None;
         }
         let dir = match_forbidden_dir(&exe_lower)?;
@@ -100,7 +118,7 @@ impl PathRuleEngine {
             rule: "PATH-001".into(),
             confidence: if in_shm { Confidence::High } else { Confidence::Low },
             priority_tier: if in_shm { "P2".into() } else { "P4".into() },
-            risk_score: if in_shm { 76 } else { 32 },
+            risk_score: if in_shm { 76 } else { 30 },
             reason: format!("Process '{}' (pid {}) is executing from '{}', a writable temporary directory.", proc.name, proc.pid, dir),
             parent_exe: None, ancestors: ancestors.to_vec(),
         })
@@ -146,7 +164,7 @@ impl PathRuleEngine {
         let full_cmd = proc.cmdline.join(" ");
         let lower = full_cmd.to_lowercase();
         let critical_pipe = lower.contains("/dev/tcp/") || lower.contains("/dev/udp/");
-        if !critical_pipe && matches!(name_lower.as_str(), "node"|"vite"|"tsx"|"esbuild"|"webpack"|"vitest"|"jest"|"tsc") {
+        if !critical_pipe && matches!(name_lower.as_str(), "node"|"vite"|"tsx"|"esbuild"|"webpack"|"vitest"|"jest"|"tsc"|"cargo"|"go"|"playwright") {
             return None;
         }
         let hit = OBFUSCATION_PATTERNS.iter().find(|&&pat| lower.contains(pat))?;
@@ -154,7 +172,7 @@ impl PathRuleEngine {
             rule: "ARG-001".into(),
             confidence: if critical_pipe { Confidence::High } else { Confidence::Low },
             priority_tier: if critical_pipe { "P1".into() } else { "P3".into() },
-            risk_score: if critical_pipe { 92 } else { 42 },
+            risk_score: if critical_pipe { 92 } else { 38 },
             reason: format!("Process '{}' (pid {}) has command-line indicator '{}': `{}`.", proc.name, proc.pid, hit, truncate(&full_cmd, 120)),
             parent_exe: None, ancestors: ancestors.to_vec(),
         })

@@ -96,7 +96,7 @@ export default function ThreatJournal() {
   });
 
   const filtered = incidents.filter((i) => {
-    if (severityFilter !== "all" && i.severity !== severityFilter) return false;
+    if (severityFilter !== "all" && String(i.severity || "").toLowerCase() !== severityFilter) return false;
     return matchesCategory(i, cat);
   });
 

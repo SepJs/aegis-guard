@@ -11,17 +11,19 @@ type RPCRequest struct {
 	Action     string                     `json:"action"`
 	IP         string                     `json:"ip,omitempty"`
 	Domain     string                     `json:"domain,omitempty"`
+	URL        string                     `json:"url,omitempty"`
 	Config     *inspector.InspectorConfig `json:"config,omitempty"`
 }
 
 type RPCResponse struct {
-	ReqID      string                       `json:"req_id,omitempty"`
-	Kind       string                       `json:"kind"`
-	OK         bool                         `json:"ok"`
-	Error      string                       `json:"error,omitempty"`
+	ReqID      string                        `json:"req_id,omitempty"`
+	Kind       string                        `json:"kind"`
+	OK         bool                          `json:"ok"`
+	Error      string                        `json:"error,omitempty"`
 	Snapshot   *inspector.InspectionSnapshot `json:"snapshot,omitempty"`
-	Config     *inspector.InspectorConfig   `json:"config,omitempty"`
-	DnsVerdict *DnsCheckResult              `json:"dns_verdict,omitempty"`
+	Config     *inspector.InspectorConfig    `json:"config,omitempty"`
+	DnsVerdict *DnsCheckResult               `json:"dns_verdict,omitempty"`
+	UrlVerdict *inspector.UrlVerdict         `json:"url_verdict,omitempty"`
 }
 
 type DnsCheckResult struct {
@@ -79,6 +81,20 @@ func (s *InspectorServer) HandleRequest(payload []byte) ([]byte, bool) {
 				Entropy:    ent,
 				Reason:     reason,
 			},
+		})
+		return b, true
+
+	case "analyze_url":
+		target := req.URL
+		if target == "" {
+			target = req.Domain
+		}
+		verdict := s.inspector.AnalyzeUrl(target)
+		b, _ := json.Marshal(RPCResponse{
+			ReqID:      req.ReqID,
+			Kind:       "rpc_response",
+			OK:         true,
+			UrlVerdict: &verdict,
 		})
 		return b, true
 

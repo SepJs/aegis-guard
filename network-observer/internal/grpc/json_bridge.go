@@ -19,11 +19,30 @@ import (
 
 const jsonBridgeAddr = "127.0.0.1:50053"
 
+type bridgeConn struct {
+	c   net.Conn
+	wmu sync.Mutex
+}
+
+func (bc *bridgeConn) writeFrame(msg []byte) error {
+	bc.wmu.Lock()
+	defer bc.wmu.Unlock()
+	_, err := bc.c.Write(msg)
+	return err
+}
+
+func framePayload(payload []byte) []byte {
+	msg := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(msg[:4], uint32(len(payload)))
+	copy(msg[4:], payload)
+	return msg
+}
+
 type JSONBridge struct {
 	eventCh   chan netmon.NetEvent
 	inspector *inspector.PacketInspector
 	rpc       *InspectorServer
-	conns     map[net.Conn]struct{}
+	conns     map[net.Conn]*bridgeConn
 	mu        sync.Mutex
 }
 
@@ -32,7 +51,7 @@ func NewJSONBridge(ch chan netmon.NetEvent, insp *inspector.PacketInspector) *JS
 		eventCh:   ch,
 		inspector: insp,
 		rpc:       NewInspectorServer(insp),
-		conns:     make(map[net.Conn]struct{}),
+		conns:     make(map[net.Conn]*bridgeConn),
 	}
 }
 
@@ -50,30 +69,28 @@ func (b *JSONBridge) Run() {
 			return
 		}
 		slog.Info("Backend client connected to Go JSON bridge", "remote", conn.RemoteAddr())
+		bc := &bridgeConn{c: conn}
 		b.mu.Lock()
-		b.conns[conn] = struct{}{}
+		b.conns[conn] = bc
 		b.mu.Unlock()
 
-		go func(c net.Conn) {
-			b.handleIncomingCommands(c)
+		go func(bc *bridgeConn) {
+			b.handleIncomingCommands(bc)
 			b.mu.Lock()
-			delete(b.conns, c)
+			delete(b.conns, bc.c)
 			b.mu.Unlock()
-			_ = c.Close()
+			_ = bc.c.Close()
 			slog.Info("Backend client disconnected from Go JSON bridge")
-		}(conn)
+		}(bc)
 	}
 }
 
-func writeFramed(c net.Conn, payload []byte) error {
-	lenBuf := make([]byte, 4)
-	binary.BigEndian.PutUint32(lenBuf, uint32(len(payload)))
-	msg := append(lenBuf, payload...)
-	_, err := c.Write(msg)
-	return err
+func writeFramed(bc *bridgeConn, payload []byte) error {
+	return bc.writeFrame(framePayload(payload))
 }
 
-func (b *JSONBridge) handleIncomingCommands(c net.Conn) {
+func (b *JSONBridge) handleIncomingCommands(bc *bridgeConn) {
+	c := bc.c
 	for {
 		lenBuf := make([]byte, 4)
 		if _, err := io.ReadFull(c, lenBuf); err != nil {
@@ -90,7 +107,7 @@ func (b *JSONBridge) handleIncomingCommands(c net.Conn) {
 
 		// Dispatch RPC query messages first
 		if respBytes, handled := b.rpc.HandleRequest(payload); handled {
-			if err := writeFramed(c, respBytes); err != nil {
+			if err := writeFramed(bc, respBytes); err != nil {
 				break
 			}
 			continue
@@ -179,16 +196,21 @@ func (b *JSONBridge) broadcast() {
 		if err != nil {
 			continue
 		}
-		lenBuf := make([]byte, 4)
-		binary.BigEndian.PutUint32(lenBuf, uint32(len(payload)))
-		msg := append(lenBuf, payload...)
+		msg := framePayload(payload)
 		b.mu.Lock()
-		for conn := range b.conns {
-			if _, err := conn.Write(msg); err != nil {
-				_ = conn.Close()
-				delete(b.conns, conn)
-			}
+		targets := make([]*bridgeConn, 0, len(b.conns))
+		for _, bc := range b.conns {
+			targets = append(targets, bc)
 		}
 		b.mu.Unlock()
+
+		for _, bc := range targets {
+			if err := bc.writeFrame(msg); err != nil {
+				_ = bc.c.Close()
+				b.mu.Lock()
+				delete(b.conns, bc.c)
+				b.mu.Unlock()
+			}
+		}
 	}
 }

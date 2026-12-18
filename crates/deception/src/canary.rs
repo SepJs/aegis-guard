@@ -99,6 +99,24 @@ impl CanaryManager {
 
     pub fn list(&self) -> Vec<CanaryToken> { self.tokens.read().unwrap().values().cloned().collect() }
 
+    pub fn rearm(&self, id: &str) -> Result<CanaryToken> {
+        let updated = {
+            let mut tokens = self.tokens.write().unwrap();
+            let mut found = None;
+            for c in tokens.values_mut() {
+                if c.id == id || c.token == id {
+                    c.triggered = false;
+                    found = Some(c.clone());
+                    break;
+                }
+            }
+            found
+        };
+        let canary = updated.ok_or_else(|| anyhow::anyhow!("Canary token '{}' not found", id))?;
+        self.persist()?;
+        Ok(canary)
+    }
+
     pub fn delete(&self, id: &str) -> Result<bool> {
         let mut tokens = self.tokens.write().unwrap();
         let before = tokens.len();

@@ -24,11 +24,11 @@ const LOLBINS: &[&str] = &[
 
 const SUSPICIOUS_PATH_MARKERS: &[&str] = &[
     "/tmp/", "/dev/shm/", "/var/tmp/",
-    "\\temp\\", "\\tmp\\", "appdata\\local\\temp", "\\downloads\\"
+    "\\temp\\", "\\tmp\\", "appdata\\local\\temp", "\\users\\public\\",
 ];
 const OFFICE_NAMES: &[&str] = &[
     "soffice","soffice.bin","libreoffice","libreoffice-writer","libreoffice-calc","evince","okular","zathura","abiword","gnumeric",
-    "winword","winword.exe","excel","excel.exe","powerpnt","powerpnt.exe","outlook","outlook.exe"
+    "winword","winword.exe","excel","excel.exe","powerpnt","powerpnt.exe","outlook","outlook.exe","acrobat.exe","acrord32.exe"
 ];
 const INTERPRETER_NAMES: &[&str] = &[
     "bash","sh","dash","zsh","python3","python","perl","ruby","node","nodejs","php","lua","tclsh","wish",
@@ -38,34 +38,48 @@ const INTERPRETER_NAMES: &[&str] = &[
 const BENIGN_DESKTOP_DAEMONS: &[&str] = &[
     "gnome-shell", "gnome-session", "gnome-session-binary", "gnome-session-ctl",
     "gnome-keyring-daemon", "gnome-terminal-server", "mutter", "xwayland", "xorg",
-    "kwin_x11", "kwin_wayland", "plasmashell", "kded5", "kded6",
+    "kwin_x11", "kwin_wayland", "plasmashell", "kded5", "kded6", "kglobalaccel",
     "systemd", "systemd-journald", "systemd-udevd", "systemd-logind", "systemd-resolved",
     "dbus-daemon", "dbus-broker", "dbus-launch",
     "pipewire", "pipewire-pulse", "wireplumber", "pulseaudio",
     "gdm", "gdm3", "gdm-session-worker", "sddm", "lightdm", "polkitd",
     "at-spi-bus-launcher", "at-spi2-registryd", "dconf-service", "ibus-daemon",
+    "flatpak-dbus-proxy", "flatpak-portal", "snapd", "packagekitd", "fwupd", "upowerd", "udisksd",
+    "networkmanager", "wpa_supplicant", "avahi-daemon", "cupsd", "bluetoothd", "thermald",
+    "dockerd", "containerd", "containerd-shim", "containerd-shim-runc-v2", "podman", "conmon",
+    "sshd", "cron", "crond", "nix-daemon", "ollama",
+    "code", "codium", "cursor", "electron", "spotify", "discord", "slack", "telegram-desktop",
+    "vlc", "gimp", "blender", "obs", "nautilus", "dolphin", "thunar", "konsole", "alacritty", "kitty", "tmux", "screen",
 ];
 
 fn is_exempt_proc(child: &ProcInfo, child_name: &str) -> bool {
     if child.pid == std::process::id() {
         return true;
     }
+    let clean_name = child_name.strip_suffix(".exe").unwrap_or(child_name);
     let exe_lower = child.exe.as_deref().unwrap_or("").to_lowercase();
-    if child_name.contains("aegis-guard")
-        || child_name.contains("aegis_guard")
-        || child_name.contains("aegis-process-engine")
-        || child_name.contains("aegis-network-observer")
-        || child_name.contains("aegis-installer")
+    if clean_name.contains("aegis-guard")
+        || clean_name.contains("aegis_guard")
+        || clean_name.contains("aegis-process-engine")
+        || clean_name.contains("aegis-network-observer")
+        || clean_name.contains("aegis-installer")
         || exe_lower.contains("aegis-guard")
         || exe_lower.contains("aegis-process-engine")
+        || exe_lower.contains("aegis-network-observer")
         || exe_lower.starts_with("/tmp/.mount_")
+        || exe_lower.starts_with("/snap/")
+        || exe_lower.starts_with("/var/lib/flatpak/")
+        || exe_lower.starts_with("/nix/store/")
     {
         return true;
     }
-    if BENIGN_DESKTOP_DAEMONS.contains(&child_name)
-        || child_name.starts_with("gsd-")
-        || child_name.starts_with("gvfs")
-        || child_name.starts_with("xdg-")
+    if BENIGN_DESKTOP_DAEMONS.contains(&clean_name)
+        || clean_name.starts_with("gsd-")
+        || clean_name.starts_with("gvfs")
+        || clean_name.starts_with("xdg-")
+        || clean_name.starts_with("flatpak-")
+        || clean_name.starts_with("systemd-")
+        || clean_name.starts_with("webkit")
     {
         return true;
     }
@@ -100,7 +114,8 @@ impl RuleEngine {
         let ancestors = self.build_ancestors(child.ppid, known);
 
         // High-confidence first (noise rules PAR-004/006/007/008 suppressed standalone)
-        if let Some(d) = self.par_001(&child_name, &parent_name, &parent, &ancestors) { return Some(d); }
+        if let Some(d) = self.par_015(child, &child_name, &ancestors) { return Some(d); }
+        if let Some(d) = self.par_001(child, &child_name, &parent_name, &parent, &ancestors) { return Some(d); }
         if let Some(d) = self.par_003(&child_name, &parent_name, &parent, &ancestors) { return Some(d); }
         if let Some(d) = self.par_012(child, &child_name, &parent_name, &ancestors) { return Some(d); }
         if let Some(d) = self.par_009(child, &child_name, &ancestors) { return Some(d); }
@@ -113,8 +128,12 @@ impl RuleEngine {
         None
     }
 
-    fn par_001(&self, child_name: &str, parent_name: &str, parent: &Option<&ProcInfo>, ancestors: &[u32]) -> Option<AnomalyDetail> {
+    fn par_001(&self, child: &ProcInfo, child_name: &str, parent_name: &str, parent: &Option<&ProcInfo>, ancestors: &[u32]) -> Option<AnomalyDetail> {
         if !self.shells.contains(child_name) || !self.browsers.contains(parent_name) { return None; }
+        let cmd = child.cmdline.join(" ").to_lowercase();
+        if cmd.contains("xdg-open") || cmd.contains("xdg-settings") || cmd.starts_with("sh -c which ") || cmd.starts_with("sh -c command -v ") {
+            return None;
+        }
         Some(AnomalyDetail {
             rule: "PAR-001".into(), confidence: Confidence::High,
             priority_tier: "P2".into(), risk_score: 82,
@@ -170,7 +189,7 @@ impl RuleEngine {
         })
     }
 
-    /// PAR-009: Executable launched from suspicious world-writable paths (/tmp, /dev/shm, Temp, Downloads)
+    /// PAR-009: Executable launched from suspicious world-writable paths (/tmp, /dev/shm, Temp)
     fn par_009(&self, child: &ProcInfo, child_name: &str, ancestors: &[u32]) -> Option<AnomalyDetail> {
         let exe = child.exe.as_deref()?.to_lowercase();
         if exe.starts_with("/tmp/.mount_") {
@@ -178,7 +197,14 @@ impl RuleEngine {
         }
         let is_sus_path = SUSPICIOUS_PATH_MARKERS.iter().any(|m| exe.contains(m));
         if !is_sus_path { return None; }
-        if matches!(child_name, "apt" | "apt-get" | "dpkg" | "yum" | "dnf" | "pacman" | "zypper" | "pip" | "pip3" | "npm" | "npx" | "cargo" | "go" | "node" | "tsx" | "vite" | "esbuild" | "rustc") {
+        if matches!(
+            child_name,
+            "apt" | "apt-get" | "dpkg" | "yum" | "dnf" | "pacman" | "zypper" |
+            "pip" | "pip3" | "npm" | "npx" | "yarn" | "pnpm" | "bun" | "cargo" |
+            "go" | "node" | "tsx" | "vite" | "esbuild" | "rustc" | "python" | "python3" |
+            "java" | "javaw" | "dotnet" | "gcc" | "g++" | "clang" | "make" | "cmake" |
+            "docker" | "kubectl" | "playwright"
+        ) {
             return None;
         }
         let in_shm = exe.contains("/dev/shm/");
@@ -186,7 +212,7 @@ impl RuleEngine {
             rule: "PAR-009".into(),
             confidence: if in_shm { Confidence::High } else { Confidence::Low },
             priority_tier: if in_shm { "P2".into() } else { "P4".into() },
-            risk_score: if in_shm { 78 } else { 32 },
+            risk_score: if in_shm { 78 } else { 30 },
             reason: format!("Process '{}' (pid {}) launched from temporary path '{}'.", child_name, child.pid, exe),
             parent_exe: None, ancestors: ancestors.to_vec(),
         })
@@ -209,7 +235,7 @@ impl RuleEngine {
     fn par_011(&self, child: &ProcInfo, child_name: &str, ancestors: &[u32]) -> Option<AnomalyDetail> {
         let cmdline = child.cmdline.join(" ").to_lowercase();
         if cmdline.is_empty() { return None; }
-        if matches!(child_name, "node" | "vite" | "tsx" | "esbuild" | "tsc" | "webpack" | "vitest" | "jest") {
+        if matches!(child_name, "node" | "vite" | "tsx" | "esbuild" | "tsc" | "webpack" | "vitest" | "jest" | "cargo" | "rustc" | "go") {
             return None;
         }
         let indicators = [
@@ -219,12 +245,12 @@ impl RuleEngine {
         ];
         let hit = indicators.iter().find(|&&i| cmdline.contains(i))?;
         let is_loopback = cmdline.contains("127.0.0.1") || cmdline.contains("localhost") || cmdline.contains("::1");
-        let has_remote_net = !is_loopback && (cmdline.contains("curl ") || cmdline.contains("wget "));
+        let has_remote_net = !is_loopback && (cmdline.contains("curl ") || cmdline.contains("wget ") || cmdline.contains("iwr ") || cmdline.contains("irm "));
         Some(AnomalyDetail {
             rule: "PAR-011".into(),
             confidence: if has_remote_net { Confidence::High } else { Confidence::Low },
             priority_tier: if has_remote_net { "P2".into() } else { "P3".into() },
-            risk_score: if has_remote_net { 76 } else { 36 },
+            risk_score: if has_remote_net { 80 } else { 32 },
             reason: format!("Process '{}' (pid {}) command line contains obfuscation / inline indicator '{}'.", child_name, child.pid, hit),
             parent_exe: None, ancestors: ancestors.to_vec(),
         })
@@ -273,17 +299,65 @@ impl RuleEngine {
         None
     }
 
-    /// PAR-014: Privilege escalation indicator — root process spawned ONLY from a non-root parent shell
+    /// PAR-014: Privilege escalation indicator — root process spawned from a non-root parent shell (exempting standard OS setuid helpers)
     fn par_014(&self, child: &ProcInfo, child_name: &str, parent_name: &str, parent: &Option<&ProcInfo>, ancestors: &[u32]) -> Option<AnomalyDetail> {
         if child.uid != 0 { return None; }
         let p = parent.as_ref()?;
         if p.uid == 0 || !self.shells.contains(parent_name) { return None; }
-        if matches!(child_name, "sudo" | "su" | "pkexec" | "doas" | "passwd") { return None; }
+        if matches!(
+            child_name,
+            "sudo" | "su" | "pkexec" | "doas" | "passwd" | "mount" | "umount" |
+            "ping" | "ping6" | "chsh" | "chfn" | "gpasswd" | "newgrp" |
+            "fusermount" | "fusermount3" | "unix_chkpwd" | "chrome-sandbox" |
+            "polkit-agent-helper-1" | "ssh-keysign" | "bwrap" | "su-exec" |
+            "xorg" | "pam_timestamp_check"
+        ) {
+            return None;
+        }
+        // Standard system paths execute audited setuid binaries normally; flag untrusted paths or shells
+        let exe_l = child.exe.as_deref().unwrap_or("").to_lowercase();
+        if (exe_l.starts_with("/usr/bin/") || exe_l.starts_with("/usr/libexec/") || exe_l.starts_with("/bin/"))
+            && !self.shells.contains(child_name)
+        {
+            return None;
+        }
         Some(AnomalyDetail {
             rule: "PAR-014".into(), confidence: Confidence::High,
-            priority_tier: "P2".into(), risk_score: 75,
+            priority_tier: "P2".into(), risk_score: 76,
             reason: format!("Root process '{}' (pid {}) spawned by non-root shell '{}' (uid {}). Privilege escalation check.", child_name, child.pid, parent_name, p.uid),
             parent_exe: p.exe.clone(), ancestors: ancestors.to_vec(),
+        })
+    }
+
+    /// PAR-015: Ransomware shadow-copy destruction, credential dumping, or container escape
+    fn par_015(&self, child: &ProcInfo, child_name: &str, ancestors: &[u32]) -> Option<AnomalyDetail> {
+        let cmdline = child.cmdline.join(" ").to_lowercase();
+        if cmdline.is_empty() { return None; }
+        let is_ransom = (cmdline.contains("vssadmin") && cmdline.contains("delete") && cmdline.contains("shadows"))
+            || (cmdline.contains("wbadmin") && cmdline.contains("delete") && cmdline.contains("catalog"))
+            || (cmdline.contains("bcdedit") && cmdline.contains("recoveryenabled") && cmdline.contains("no"));
+        let is_cred = cmdline.contains("sekurlsa::logonpasswords")
+            || (cmdline.contains("procdump") && cmdline.contains("lsass"))
+            || (cmdline.contains("security") && cmdline.contains("dump-keychain"));
+        let is_escape = cmdline.contains("notify_on_release") || (cmdline.contains("nsenter") && cmdline.contains("--target 1"));
+
+        if !is_ransom && !is_cred && !is_escape {
+            return None;
+        }
+        Some(AnomalyDetail {
+            rule: if is_cred { "ARG-003" } else { "PAR-015" }.into(),
+            confidence: Confidence::High,
+            priority_tier: "P1".into(),
+            risk_score: 95,
+            reason: if is_cred {
+                format!("Credential extraction command detected in '{}' (pid {}).", child_name, child.pid)
+            } else if is_escape {
+                format!("Container host escape primitive detected in '{}' (pid {}).", child_name, child.pid)
+            } else {
+                format!("Ransomware shadow-copy / recovery tampering detected in '{}' (pid {}).", child_name, child.pid)
+            },
+            parent_exe: None,
+            ancestors: ancestors.to_vec(),
         })
     }
 

@@ -57,7 +57,7 @@ impl ResponseEngine {
 
         let result = match req.kind {
             ActionKind::Kill => kill::kill_process(req.pid, req.process_name.clone()).await,
-            ActionKind::Quarantine => quarantine::quarantine_process(req.pid, req.process_name.clone()).await,
+            ActionKind::Quarantine => quarantine::quarantine_process(req.pid, req.process_name.clone(), req.exe_path.clone()).await,
             ActionKind::LiftQuarantine => quarantine::lift_quarantine(req.pid).await,
             ActionKind::Whitelist => {
                 self.whitelist.add(req.pid, req.process_name.clone(), req.exe_path.clone())

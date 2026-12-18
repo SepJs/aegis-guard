@@ -74,11 +74,12 @@ impl IpcWriter {
     }
 
     async fn try_connect(&mut self) -> Result<(), IpcError> {
-        let is_tcp = self.socket_path.contains(':') || cfg!(windows);
+        let parsed_tcp = self.socket_path.parse::<std::net::SocketAddr>().is_ok();
+        let is_tcp = parsed_tcp || cfg!(windows);
 
         for (attempt, &delay_ms) in BACKOFF_MS.iter().enumerate() {
             if is_tcp {
-                let addr = if self.socket_path.contains(':') {
+                let addr = if parsed_tcp {
                     self.socket_path.clone()
                 } else {
                     "127.0.0.1:50054".to_string()

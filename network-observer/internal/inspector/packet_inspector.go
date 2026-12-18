@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 type FlowSample struct {
@@ -104,13 +106,23 @@ type InspectionSnapshot struct {
 }
 
 var knownC2Ports = map[uint16]string{
-	4444: "Metasploit Handler",
-	4445: "Metasploit Alt Handler",
-	1337: "RAT / C2 Listener",
+	4444:  "Metasploit Handler",
+	4445:  "Metasploit Alt Handler",
+	1337:  "RAT / C2 Listener",
 	31337: "Back Orifice",
-	6666: "Reverse Shell Channel",
-	6667: "IRC Botnet C2",
-	9001: "Tor / C2 Relay",
+	6666:  "Reverse Shell Channel",
+	6667:  "IRC Botnet C2",
+	9001:  "Tor / C2 Relay",
+	8888:  "Empire / Covenant C2",
+	5555:  "Android ADB / RAT",
+}
+
+var lateralMovePorts = map[uint16]string{
+	445:  "SMB / CIFS",
+	3389: "RDP",
+	5985: "WinRM HTTP",
+	5986: "WinRM HTTPS",
+	135:  "WMI / DCOM",
 }
 
 var interactiveShells = map[string]bool{
@@ -125,6 +137,9 @@ type PacketInspector struct {
 	snmp         SnmpCounters
 	lastSnmpSegs uint64
 	lastSnmpTime time.Time
+	hasPrevBytes bool
+	prevHostTX   uint64
+	prevHostRX   uint64
 	findings     []FlowFinding
 	arpTable     []ArpSample
 	portHistory  map[uint32]map[string]time.Time
@@ -135,6 +150,29 @@ type PacketInspector struct {
 	bytesInspected   atomic.Uint64
 	lastSynRecv      atomic.Int64
 	lastScanTs       atomic.Int64
+}
+
+func (p *PacketInspector) RecordHostBytes(txTotal, rxTotal uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.hasPrevBytes {
+		p.prevHostTX = txTotal
+		p.prevHostRX = rxTotal
+		p.hasPrevBytes = true
+		return
+	}
+	var delta uint64
+	if txTotal >= p.prevHostTX {
+		delta += txTotal - p.prevHostTX
+	}
+	if rxTotal >= p.prevHostRX {
+		delta += rxTotal - p.prevHostRX
+	}
+	p.prevHostTX = txTotal
+	p.prevHostRX = rxTotal
+	if delta > 0 {
+		p.bytesInspected.Add(delta)
+	}
 }
 
 func New() *PacketInspector {
@@ -195,15 +233,12 @@ func (p *PacketInspector) InspectSnapshot(flows []FlowSample, arp []ArpSample) [
 	p.flowsAnalyzed.Add(uint64(len(flows)))
 	p.packetsInspected.Store(snmp.TCPInSegs + snmp.TCPOutSegs + snmp.UDPInDatagrams + snmp.UDPOutDatagrams)
 
-	var totalBytes uint64
 	var synRecvCount int
 	for _, f := range flows {
-		totalBytes += f.BytesTX + f.BytesRX
 		if f.State == "SYN_RECV" {
 			synRecvCount++
 		}
 	}
-	p.bytesInspected.Add(totalBytes)
 	p.lastSynRecv.Store(int64(synRecvCount))
 
 	// Fan-out flows across Go worker goroutines
@@ -259,6 +294,26 @@ func (p *PacketInspector) InspectSnapshot(flows []FlowSample, arp []ArpSample) [
 			Summary:      fmt.Sprintf("%d concurrent half-open SYN_RECV sockets exceed threshold (%d)", synRecvCount, cfg.SynFloodThreshold),
 			SignatureHit: "L4_HALF_OPEN_SYN_BACKLOG",
 			ActionTaken:  "RATE_MONITORED",
+			TsMs:         nowMs,
+		})
+	}
+
+	// High TCP retransmission spike check (packet loss / flood / injection interference)
+	if snmp.TCPOutSegs > 250 && snmp.RetransRatePct >= 8.0 {
+		freshFindings = append(freshFindings, FlowFinding{
+			ID:           fmt.Sprintf("pkt-retx-%d", nowMs),
+			Category:     "HIGH_RETRANS_ANOMALY",
+			Severity:     "medium",
+			Rule:         "PKT-TCP-002",
+			PID:          0,
+			Process:      "kernel-tcp-stack",
+			Protocol:     "TCP",
+			SrcEndpoint:  "local:tcp",
+			DstEndpoint:  "network",
+			State:        "ACTIVE",
+			Summary:      fmt.Sprintf("Elevated TCP retransmission ratio %.2f%% (%d/%d segments)", snmp.RetransRatePct, snmp.TCPRetransSegs, snmp.TCPOutSegs),
+			SignatureHit: "L4_TCP_RETRANS_SPIKE",
+			ActionTaken:  "MONITORED",
 			TsMs:         nowMs,
 		})
 	}
@@ -357,6 +412,68 @@ func (p *PacketInspector) inspectFlowWorker(f FlowSample, cfg InspectorConfig, n
 		}
 	}
 
+	// Cloud instance metadata SSRF probe
+	if f.RemoteIP == "169.254.169.254" || f.RemoteIP == "100.100.100.200" {
+		return &FlowFinding{
+			ID:           fmt.Sprintf("pkt-ssrf-%d-%d", f.PID, nowMs),
+			Category:     "SSRF_METADATA",
+			Severity:     "high",
+			Rule:         "NET-005",
+			PID:          f.PID,
+			Process:      f.Process,
+			Protocol:     strings.ToUpper(f.Protocol),
+			SrcEndpoint:  fmt.Sprintf("%s:%d", f.LocalIP, f.LocalPort),
+			DstEndpoint:  fmt.Sprintf("%s:%d", f.RemoteIP, f.RemotePort),
+			State:        f.State,
+			Summary:      fmt.Sprintf("Process '%s' accessed cloud instance metadata IP %s (SSRF risk)", f.Process, f.RemoteIP),
+			SignatureHit: "CLOUD_METADATA_SSRF",
+			ActionTaken:  "ALERTED",
+			TsMs:         nowMs,
+		}
+	}
+
+	// Unexpected outbound lateral movement ports
+	if label, ok := lateralMovePorts[f.RemotePort]; ok && f.State == "ESTABLISHED" {
+		if procLower != "remmina" && procLower != "xfreerdp" && procLower != "smbclient" && procLower != "mstsc.exe" {
+			return &FlowFinding{
+				ID:           fmt.Sprintf("pkt-lat-%d-%d-%d", f.PID, f.RemotePort, nowMs),
+				Category:     "LATERAL_MOVEMENT",
+				Severity:     "high",
+				Rule:         "NET-007",
+				PID:          f.PID,
+				Process:      f.Process,
+				Protocol:     strings.ToUpper(f.Protocol),
+				SrcEndpoint:  fmt.Sprintf("%s:%d", f.LocalIP, f.LocalPort),
+				DstEndpoint:  fmt.Sprintf("%s:%d", f.RemoteIP, f.RemotePort),
+				State:        f.State,
+				Summary:      fmt.Sprintf("Process '%s' established %s session to %s:%d", f.Process, label, f.RemoteIP, f.RemotePort),
+				SignatureHit: fmt.Sprintf("LATERAL_PORT_%d", f.RemotePort),
+				ActionTaken:  "MONITORED",
+				TsMs:         nowMs,
+			}
+		}
+	}
+
+	// Cleartext FTP / Telnet socket
+	if (f.RemotePort == 21 || f.RemotePort == 23) && f.State == "ESTABLISHED" {
+		return &FlowFinding{
+			ID:           fmt.Sprintf("pkt-clr-%d-%d-%d", f.PID, f.RemotePort, nowMs),
+			Category:     "CLEARTEXT_PROTOCOL",
+			Severity:     "medium",
+			Rule:         "NET-008",
+			PID:          f.PID,
+			Process:      f.Process,
+			Protocol:     strings.ToUpper(f.Protocol),
+			SrcEndpoint:  fmt.Sprintf("%s:%d", f.LocalIP, f.LocalPort),
+			DstEndpoint:  fmt.Sprintf("%s:%d", f.RemoteIP, f.RemotePort),
+			State:        f.State,
+			Summary:      fmt.Sprintf("Process '%s' using unencrypted cleartext port %d", f.Process, f.RemotePort),
+			SignatureHit: fmt.Sprintf("CLEARTEXT_PORT_%d", f.RemotePort),
+			ActionTaken:  "MONITORED",
+			TsMs:         nowMs,
+		}
+	}
+
 	// Sliding-window distinct target sweep detection (excludes standard web clients on 80/443)
 	if cfg.PortScanGuard && f.PID > 0 && f.RemotePort != 80 && f.RemotePort != 443 && f.RemotePort != 53 {
 		target := fmt.Sprintf("%s:%d", f.RemoteIP, f.RemotePort)
@@ -376,6 +493,18 @@ func (p *PacketInspector) inspectFlowWorker(f FlowSample, cfg InspectorConfig, n
 			}
 		}
 		distinctTargets := len(hist)
+		if len(p.portHistory) > 256 {
+			for oldPid, oldHist := range p.portHistory {
+				for k, ts := range oldHist {
+					if ts.Before(cutoff) {
+						delete(oldHist, k)
+					}
+				}
+				if len(oldHist) == 0 {
+					delete(p.portHistory, oldPid)
+				}
+			}
+		}
 		p.mu.Unlock()
 
 		if distinctTargets >= cfg.PortScanThreshold {
@@ -406,19 +535,248 @@ func (p *PacketInspector) AnalyzeDnsDomain(domain string) (bool, float64, string
 	if domain == "" {
 		return false, 0, ""
 	}
-	parts := strings.Split(domain, ".")
+	parts := strings.Split(strings.Trim(domain, "."), ".")
 	if len(parts) < 3 {
 		return false, 0, ""
 	}
 	sub := parts[0]
-	if len(sub) < 42 {
-		return false, 0, ""
+	allSub := strings.Join(parts[:len(parts)-2], "")
+	ent := shannonEntropyString(allSub)
+
+	hexCount := 0
+	for i := 0; i < len(sub); i++ {
+		c := sub[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			hexCount++
+		}
 	}
-	ent := shannonEntropyString(sub)
-	if ent >= 3.95 {
-		return true, ent, fmt.Sprintf("High-entropy DNS label len=%d entropy=%.2f", len(sub), ent)
+	isLongHex := len(sub) >= 24 && hexCount == len(sub)
+	if isLongHex || len(domain) >= 72 || len(parts) >= 6 || (len(sub) >= 28 && ent >= 3.70) {
+		return true, ent, fmt.Sprintf("DNS tunneling suspected: labels=%d fqdn_len=%d sub_len=%d entropy=%.2f", len(parts), len(domain), len(sub), ent)
 	}
 	return false, ent, ""
+}
+
+type UrlAnalysisFactor struct {
+	Name   string `json:"name"`
+	Impact int    `json:"impact"`
+	Desc   string `json:"desc"`
+}
+
+type UrlVerdict struct {
+	Input              string              `json:"input"`
+	NormalizedUrl      string              `json:"normalized_url"`
+	Scheme             string              `json:"scheme"`
+	Host               string              `json:"host"`
+	Port               *int                `json:"port"`
+	Path               string              `json:"path"`
+	Tld                string              `json:"tld"`
+	IsValid            bool                `json:"is_valid"`
+	RiskScore          int                 `json:"risk_score"`
+	Verdict            string              `json:"verdict"`
+	Severity           string              `json:"severity"`
+	Category           string              `json:"category"`
+	MitreTechnique     string              `json:"mitre_technique"`
+	Flags              []string            `json:"flags"`
+	Factors            []UrlAnalysisFactor `json:"factors"`
+	BrandImpersonation *string             `json:"brand_impersonation"`
+	Entropy            float64             `json:"entropy"`
+	Recommendation     string              `json:"recommendation"`
+	Explanation        string              `json:"explanation"`
+}
+
+func (p *PacketInspector) AnalyzeUrl(rawUrl string) UrlVerdict {
+	trimmed := strings.TrimSpace(rawUrl)
+	refanged := strings.NewReplacer("hxxps://", "https://", "HXXPS://", "https://", "hxxp://", "http://", "HXXP://", "http://", "[.]", ".", "(.)", ".", "[:]", ":").Replace(trimmed)
+	lowerRaw := strings.ToLower(refanged)
+
+	if strings.HasPrefix(lowerRaw, "javascript:") || strings.HasPrefix(lowerRaw, "vbscript:") || strings.HasPrefix(lowerRaw, "data:text/html") {
+		return UrlVerdict{
+			Input: rawUrl, NormalizedUrl: refanged, Scheme: strings.SplitN(lowerRaw, ":", 2)[0],
+			Host: "(inline-script-uri)", Path: "", IsValid: true, RiskScore: 92,
+			Verdict: "CRITICAL", Severity: "critical", Category: "ScriptInjectionURI",
+			MitreTechnique: "Drive-by / Script URI Execution (T1189)",
+			Flags:          []string{"DANGEROUS_URI_SCHEME"},
+			Factors:        []UrlAnalysisFactor{{Name: "Executable URI Scheme", Impact: 92, Desc: "Inline script URI can execute arbitrary client code"}},
+			Entropy:        shannonEntropyString(refanged),
+			Recommendation: "Block link immediately; never open inline javascript/data URIs.",
+			Explanation:    "Dangerous inline URI scheme detected.",
+		}
+	}
+
+	withScheme := refanged
+	if !strings.Contains(refanged, "://") {
+		withScheme = "https://" + refanged
+	}
+	parsed, err := url.Parse(withScheme)
+	if err != nil || parsed.Hostname() == "" {
+		return UrlVerdict{
+			Input: rawUrl, NormalizedUrl: refanged, IsValid: false, RiskScore: 0,
+			Verdict: "SAFE", Severity: "informational", Category: "InvalidURL",
+			MitreTechnique: "None", Flags: []string{"INVALID_SYNTAX"}, Factors: []UrlAnalysisFactor{},
+			Recommendation: "Provide a valid URL or hostname.",
+			Explanation:    "Input could not be parsed as a valid URL.",
+		}
+	}
+
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	var portPtr *int
+	if ps := parsed.Port(); ps != "" {
+		if pv, convErr := strconv.Atoi(ps); convErr == nil {
+			portPtr = &pv
+		}
+	}
+	labels := strings.Split(host, ".")
+	isIp := net.ParseIP(host) != nil
+	tld := ""
+	rootDom := host
+	if !isIp && len(labels) >= 2 {
+		tld = labels[len(labels)-1]
+		rootDom = labels[len(labels)-2] + "." + tld
+	}
+	ent := math.Round(shannonEntropyString(strings.ReplaceAll(host, ".", ""))*1000) / 1000
+
+	score := 0
+	flags := make([]string, 0)
+	factors := make([]UrlAnalysisFactor, 0)
+	var brandHit *string
+
+	if host == "169.254.169.254" || host == "metadata.google.internal" || host == "100.100.100.200" {
+		score += 82
+		flags = append(flags, "CLOUD_METADATA_SSRF")
+		factors = append(factors, UrlAnalysisFactor{Name: "Cloud Metadata SSRF", Impact: 82, Desc: "Targets cloud instance metadata endpoint"})
+	}
+	if parsed.User != nil || strings.Contains(withScheme, "@") {
+		score += 58
+		flags = append(flags, "USERINFO_SPOOFING")
+		factors = append(factors, UrlAnalysisFactor{Name: "Credential Trap (@ Spoof)", Impact: 58, Desc: "Contains '@' userinfo prefix disguising destination host"})
+	}
+	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	if isIp && !isLoopback && host != "169.254.169.254" {
+		score += 36
+		flags = append(flags, "RAW_IP_HOST")
+		factors = append(factors, UrlAnalysisFactor{Name: "Direct IP Host", Impact: 36, Desc: "Connects directly to raw IP without verifiable domain"})
+	}
+	if strings.Contains(host, "xn--") {
+		score += 55
+		flags = append(flags, "HOMOGRAPH_PUNYCODE")
+		factors = append(factors, UrlAnalysisFactor{Name: "Punycode / Homograph IDN", Impact: 55, Desc: "Internationalized xn-- Punycode domain may mask lookalike glyphs"})
+	}
+	for _, r := range host {
+		if r > 127 && unicode.IsLetter(r) {
+			score += 60
+			flags = append(flags, "HOMOGRAPH_MIXED_SCRIPT")
+			factors = append(factors, UrlAnalysisFactor{Name: "Mixed-Script Unicode Host", Impact: 60, Desc: "Contains non-ASCII script glyphs in hostname"})
+			break
+		}
+	}
+
+	highRiskTlds := map[string]bool{"zip": true, "mov": true, "tk": true, "ml": true, "ga": true, "cf": true, "gq": true, "top": true, "xyz": true, "click": true, "bad": true, "icu": true, "rest": true}
+	if tld == "onion" {
+		score += 55
+		flags = append(flags, "DARKNET_ONION")
+		factors = append(factors, UrlAnalysisFactor{Name: "Tor Hidden Service", Impact: 55, Desc: "Uses .onion darknet routing"})
+	} else if highRiskTlds[tld] {
+		score += 24
+		flags = append(flags, "HIGH_RISK_TLD")
+		factors = append(factors, UrlAnalysisFactor{Name: "High-Risk TLD", Impact: 24, Desc: fmt.Sprintf("Top-level domain .%s is frequently abused for phishing/C2", tld)})
+	}
+
+	shorteners := map[string]bool{"bit.ly": true, "tinyurl.com": true, "t.co": true, "is.gd": true, "rebrand.ly": true, "cutt.ly": true, "rb.gy": true}
+	if shorteners[host] || shorteners[rootDom] {
+		score += 22
+		flags = append(flags, "URL_SHORTENER")
+		factors = append(factors, UrlAnalysisFactor{Name: "URL Shortener", Impact: 22, Desc: "Obfuscates final redirect target"})
+	}
+
+	pathLower := strings.ToLower(parsed.Path)
+	for _, dext := range []string{".pdf.exe", ".doc.exe", ".jpg.exe", ".png.exe", ".pdf.bat", ".txt.sh"} {
+		if strings.HasSuffix(pathLower, dext) {
+			score += 58
+			flags = append(flags, "DOUBLE_EXT_PAYLOAD_URL")
+			factors = append(factors, UrlAnalysisFactor{Name: "Double-Extension Masquerade", Impact: 58, Desc: "Path disguises executable behind document extension"})
+			break
+		}
+	}
+	for _, eext := range []string{".exe", ".msi", ".ps1", ".bat", ".hta", ".scr", ".sh", ".elf", ".apk", ".lnk"} {
+		if strings.HasSuffix(pathLower, eext) {
+			score += 34
+			flags = append(flags, "EXECUTABLE_PAYLOAD_LINK")
+			factors = append(factors, UrlAnalysisFactor{Name: "Direct Executable Download", Impact: 34, Desc: "Serves raw binary or script payload"})
+			break
+		}
+	}
+	if scheme == "http" && !isLoopback {
+		score += 14
+		flags = append(flags, "CLEARTEXT_HTTP")
+		factors = append(factors, UrlAnalysisFactor{Name: "Unencrypted HTTP", Impact: 14, Desc: "Link lacks TLS encryption"})
+	}
+	if !isIp && len(labels) >= 5 {
+		score += 18
+		flags = append(flags, "DEEP_SUBDOMAIN_CHAIN")
+		factors = append(factors, UrlAnalysisFactor{Name: "Deep Subdomain Nesting", Impact: 18, Desc: "5+ DNS labels often abused for brand spoofing"})
+	}
+	if !isIp && ent >= 3.85 {
+		score += 24
+		flags = append(flags, "HIGH_HOST_ENTROPY")
+		factors = append(factors, UrlAnalysisFactor{Name: "High Hostname Entropy (DGA)", Impact: 24, Desc: fmt.Sprintf("Hostname entropy %.2f suggests DGA infrastructure", ent)})
+	}
+	if portPtr != nil {
+		if _, bad := knownC2Ports[uint16(*portPtr)]; bad {
+			score += 40
+			flags = append(flags, "NONSTANDARD_C2_PORT")
+			factors = append(factors, UrlAnalysisFactor{Name: "Known C2 Port", Impact: 40, Desc: fmt.Sprintf("Target uses known C2/implant port :%d", *portPtr)})
+		}
+	}
+	if score > 100 {
+		score = 100
+	}
+
+	verdict := "SAFE"
+	sev := "informational"
+	if score >= 80 {
+		verdict = "CRITICAL"
+		sev = "critical"
+	} else if score >= 60 {
+		verdict = "MALICIOUS"
+		sev = "high"
+	} else if score >= 30 {
+		verdict = "SUSPICIOUS"
+		sev = "medium"
+	} else if score >= 12 {
+		verdict = "LOW_RISK"
+		sev = "low"
+	}
+
+	rec := "Destination passes URL reputation, homograph, and entropy checks."
+	if score >= 60 {
+		rec = "BLOCK & DO NOT OPEN: High-confidence phishing, dropper, or C2 URL."
+	} else if score >= 30 {
+		rec = "CAUTION: Inspect destination in an isolated sandbox before opening."
+	}
+
+	return UrlVerdict{
+		Input:              rawUrl,
+		NormalizedUrl:      refanged,
+		Scheme:             scheme,
+		Host:               host,
+		Port:               portPtr,
+		Path:               parsed.Path,
+		Tld:                tld,
+		IsValid:            true,
+		RiskScore:          score,
+		Verdict:            verdict,
+		Severity:           sev,
+		Category:           "URLInspection",
+		MitreTechnique:     "Application Layer Protocol (T1071.001)",
+		Flags:              flags,
+		Factors:            factors,
+		BrandImpersonation: brandHit,
+		Entropy:            ent,
+		Recommendation:     rec,
+		Explanation:        fmt.Sprintf("Analyzed '%s' (%s) with %d indicator(s). Risk score: %d/100.", host, strings.ToUpper(scheme), len(factors), score),
+	}
 }
 
 func (p *PacketInspector) Snapshot() InspectionSnapshot {

@@ -1,12 +1,14 @@
+use std::io::Read;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use anyhow::Result;
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::feed;
 use crate::ioc::{IocStats, IocStore};
-use crate::models::{IocKind, IocMatch};
+use crate::models::{IocKind, IocMatch, ThreatEntry};
 
 pub struct ThreatMatcher { store: Arc<IocStore> }
 
@@ -16,6 +18,12 @@ impl ThreatMatcher {
         feed::load_bundled(&store)?;
         feed::load_custom(&store).ok();
         Ok(Self { store })
+    }
+
+    pub fn reload(&self) -> Result<usize> {
+        let mut total = feed::load_bundled(&self.store)?;
+        total += feed::load_custom(&self.store).unwrap_or(0);
+        Ok(total)
     }
 
     pub fn start_auto_update(&self) {
@@ -50,9 +58,48 @@ impl ThreatMatcher {
     }
 
     pub fn check_file(&self, path: &str) -> Option<IocMatch> {
-        let data = std::fs::read(path).ok()?;
-        let hash = blake3::hash(&data).to_hex().to_string();
-        self.check_hash(&hash, &format!("file:{}", path))
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 { break; }
+            hasher.update(&buf[..n]);
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        self.check_hash(&hex, &format!("file:{}", path))
+    }
+
+    pub fn list_entries(&self) -> Vec<ThreatEntry> {
+        self.store.list_all()
+    }
+
+    pub fn add_custom_entry(&self, entry: ThreatEntry) -> Result<ThreatEntry> {
+        let mut custom = feed::load_custom_entries().unwrap_or_default();
+        let key = entry.ioc.to_lowercase();
+        custom.retain(|e| e.ioc.to_lowercase() != key);
+        custom.push(entry.clone());
+        feed::save_custom_entries(&custom)?;
+        self.store.ingest(vec![entry.clone()])?;
+        Ok(entry)
+    }
+
+    pub fn remove_custom_entry(&self, ioc: &str) -> Result<bool> {
+        let key = ioc.trim().to_lowercase();
+        let mut custom = feed::load_custom_entries().unwrap_or_default();
+        let before = custom.len();
+        custom.retain(|e| e.ioc.to_lowercase() != key);
+        let removed_disk = custom.len() < before;
+        if removed_disk {
+            feed::save_custom_entries(&custom)?;
+        }
+        let removed_mem = self.store.remove_custom(ioc);
+        Ok(removed_disk || removed_mem)
     }
 
     pub fn stats(&self) -> IocStats { self.store.stats() }

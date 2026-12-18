@@ -25,7 +25,20 @@ impl IocStore {
             match e.kind {
                 crate::models::IocKind::Ip => {
                     if let Ok(ip) = e.ioc.parse::<IpAddr>() { self.ips.write().unwrap().insert(ip, e); count += 1; }
-                    else if let Ok(net) = e.ioc.parse::<IpNet>() { self.cidrs.write().unwrap().push((net, e)); count += 1; }
+                    else if let Ok(net) = e.ioc.parse::<IpNet>() {
+                        let mut cidrs = self.cidrs.write().unwrap();
+                        cidrs.retain(|(existing, _)| *existing != net);
+                        cidrs.push((net, e));
+                        count += 1;
+                    }
+                }
+                crate::models::IocKind::Cidr => {
+                    if let Ok(net) = e.ioc.parse::<IpNet>() {
+                        let mut cidrs = self.cidrs.write().unwrap();
+                        cidrs.retain(|(existing, _)| *existing != net);
+                        cidrs.push((net, e));
+                        count += 1;
+                    }
                 }
                 crate::models::IocKind::Domain => { self.domains.write().unwrap().insert(e.ioc.to_lowercase(), e); count += 1; }
                 crate::models::IocKind::Sha256 => { self.sha256.write().unwrap().insert(e.ioc.to_lowercase(), e); count += 1; }
@@ -35,6 +48,53 @@ impl IocStore {
             }
         }
         Ok(count)
+    }
+
+    pub fn list_all(&self) -> Vec<ThreatEntry> {
+        let mut out = Vec::new();
+        out.extend(self.ips.read().unwrap().values().cloned());
+        out.extend(self.cidrs.read().unwrap().iter().map(|(_, e)| e.clone()));
+        out.extend(self.domains.read().unwrap().values().cloned());
+        out.extend(self.sha256.read().unwrap().values().cloned());
+        out.extend(self.md5.read().unwrap().values().cloned());
+        out.sort_by(|a, b| b.added_ts.cmp(&a.added_ts).then_with(|| a.ioc.cmp(&b.ioc)));
+        out
+    }
+
+    pub fn remove_custom(&self, ioc: &str) -> bool {
+        let target = ioc.trim().to_lowercase();
+        let mut removed = false;
+        {
+            let mut ips = self.ips.write().unwrap();
+            let before = ips.len();
+            ips.retain(|_, e| !(e.feed == "custom_local" && e.ioc.to_lowercase() == target));
+            removed |= ips.len() < before;
+        }
+        {
+            let mut cidrs = self.cidrs.write().unwrap();
+            let before = cidrs.len();
+            cidrs.retain(|(_, e)| !(e.feed == "custom_local" && e.ioc.to_lowercase() == target));
+            removed |= cidrs.len() < before;
+        }
+        {
+            let mut domains = self.domains.write().unwrap();
+            let before = domains.len();
+            domains.retain(|_, e| !(e.feed == "custom_local" && e.ioc.to_lowercase() == target));
+            removed |= domains.len() < before;
+        }
+        {
+            let mut sha256 = self.sha256.write().unwrap();
+            let before = sha256.len();
+            sha256.retain(|_, e| !(e.feed == "custom_local" && e.ioc.to_lowercase() == target));
+            removed |= sha256.len() < before;
+        }
+        {
+            let mut md5 = self.md5.write().unwrap();
+            let before = md5.len();
+            md5.retain(|_, e| !(e.feed == "custom_local" && e.ioc.to_lowercase() == target));
+            removed |= md5.len() < before;
+        }
+        removed
     }
 
     pub fn check_ip(&self, ip: &IpAddr) -> Option<ThreatEntry> {

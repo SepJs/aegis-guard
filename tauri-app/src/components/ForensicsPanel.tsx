@@ -510,7 +510,7 @@ export default function ForensicsPanel() {
             </div>
 
             {/* Custom Target / Script / Directory Scanner */}
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto auto", gap: 8, alignItems: "center" }}>
+            <div className="forensics-target-grid">
               <input
                 className="challenge-input"
                 value={targetPath}

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "../lib/ipc/core";
 import CustomSelect, { type SelectOption } from "./CustomSelect";
-import type { IocStats, IocMatch, ThreatIntelFeedEntry } from "../types";
+import type { IocStats, IocMatch, ThreatIntelFeedEntry, UrlAnalysisResult } from "../types";
 
 const IOC_KIND_OPTIONS: SelectOption<string>[] = [
   { value: "ip", label: "IPv4 / IPv6 Address" },
@@ -29,6 +29,12 @@ export default function ThreatIntelPanel() {
   // Feed Browser Filter
   const [feedFilter, setFeedFilter] = useState("");
   const [reloadingFeed, setReloadingFeed] = useState(false);
+
+  // Deep Link / URL Security Analyzer
+  const [urlInput, setUrlInput] = useState("");
+  const [urlResult, setUrlResult] = useState<UrlAnalysisResult | null>(null);
+  const [urlLoading, setUrlLoading] = useState(false);
+  const [urlErr, setUrlErr] = useState<string | null>(null);
 
   const loadFeed = useCallback(async () => {
     try {
@@ -62,6 +68,22 @@ export default function ThreatIntelPanel() {
       setLookupErr(String(e?.message || e));
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function inspectUrl(override?: string) {
+    const target = (override ?? urlInput).trim();
+    if (!target) return;
+    if (override) setUrlInput(override);
+    setUrlLoading(true);
+    setUrlErr(null);
+    try {
+      const res = await invoke<UrlAnalysisResult>("analyze_url", { url: target });
+      setUrlResult(res);
+    } catch (e: any) {
+      setUrlErr(String(e?.message || e));
+    } finally {
+      setUrlLoading(false);
     }
   }
 
@@ -134,12 +156,206 @@ export default function ThreatIntelPanel() {
         )}
         <div className="toolbar-right">
           <span style={{ fontSize: 10, color: "var(--tx2)", letterSpacing: ".05em" }}>
-            CIDR + DOMAIN + HASH ENGINE
+            URL + CIDR + DOMAIN + HASH ENGINE
           </span>
           <button type="button" className="sm-btn" onClick={handleReloadFeed} disabled={reloadingFeed}>
             {reloadingFeed ? "SYNCING…" : "↻ RELOAD FEEDS"}
           </button>
         </div>
+      </div>
+
+      {/* Deep Link & URL Security Analyzer */}
+      <div style={{ padding: "14px 16px", borderBottom: "1px solid var(--border)", background: "var(--bg1)" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+          <span style={{ fontSize: 10, fontWeight: 700, color: "var(--tx2)", letterSpacing: ".08em", textTransform: "uppercase" }}>
+            Deep Link &amp; Phishing / Dropper URL Analyzer
+          </span>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {[
+              { label: "Safe HTTPS", val: "https://github.com/SepJs/aegis-guard" },
+              { label: "Brand Phish", val: "https://google.com@evil-login.xyz/auth" },
+              { label: "Dropper URL", val: "hxxp://198[.]51[.]100[.]44:4444/invoice.pdf.exe" },
+              { label: "Cloud SSRF", val: "http://169.254.169.254/latest/meta-data/" },
+            ].map((sample) => (
+              <button
+                key={sample.label}
+                type="button"
+                className="sm-btn sm-btn--compact"
+                onClick={() => inspectUrl(sample.val)}
+              >
+                {sample.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <input
+            id="url-analyzer-input"
+            className="search-input"
+            style={{ flex: "1 1 220px", minWidth: 0, width: "auto", fontFamily: "var(--mono)" }}
+            placeholder="Paste URL, shortened link, or defanged IOC (hxxp://..., domain[.]bad/payload.exe)…"
+            value={urlInput}
+            onChange={(e) => setUrlInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") inspectUrl();
+            }}
+          />
+          <button
+            id="url-analyzer-submit"
+            type="button"
+            className="action-btn action-btn--primary"
+            onClick={() => inspectUrl()}
+            disabled={urlLoading || !urlInput.trim()}
+          >
+            {urlLoading ? "ANALYZING…" : "ANALYZE LINK"}
+          </button>
+        </div>
+
+        {urlErr && (
+          <div style={{ marginTop: 8, fontSize: 11, color: "var(--redl)" }}>⚠ {urlErr}</div>
+        )}
+
+        {urlResult && (
+          <div
+            id="url-analyzer-result"
+            style={{
+              marginTop: 10,
+              padding: "12px 14px",
+              borderRadius: 6,
+              border: `1px solid ${
+                urlResult.risk_score >= 60
+                  ? "var(--red)"
+                  : urlResult.risk_score >= 30
+                  ? "var(--amber)"
+                  : "var(--teal)"
+              }`,
+              background:
+                urlResult.risk_score >= 60
+                  ? "rgba(220,38,38,.08)"
+                  : urlResult.risk_score >= 30
+                  ? "rgba(245,158,11,.08)"
+                  : "rgba(13,148,136,.08)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 700,
+                    padding: "3px 8px",
+                    borderRadius: 4,
+                    fontFamily: "var(--mono)",
+                    background:
+                      urlResult.risk_score >= 60
+                        ? "var(--red)"
+                        : urlResult.risk_score >= 30
+                        ? "var(--amber)"
+                        : "var(--teal)",
+                    color: "#fff",
+                  }}
+                >
+                  {urlResult.verdict} · {urlResult.risk_score}/100
+                </span>
+                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--tx0)" }}>
+                  {urlResult.category}
+                </span>
+              </div>
+              <span style={{ fontSize: 10, fontFamily: "var(--mono)", color: "var(--tx2)" }}>
+                {urlResult.mitre_technique}
+              </span>
+            </div>
+
+            <div style={{ width: "100%", height: 5, background: "var(--bg0)", borderRadius: 3, overflow: "hidden" }}>
+              <div
+                style={{
+                  width: `${Math.min(100, Math.max(4, urlResult.risk_score))}%`,
+                  height: "100%",
+                  background:
+                    urlResult.risk_score >= 60
+                      ? "var(--redl)"
+                      : urlResult.risk_score >= 30
+                      ? "var(--amberl)"
+                      : "var(--teall)",
+                  transition: "width 200ms ease",
+                }}
+              />
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))", gap: 8, fontSize: 11 }}>
+              <div>
+                <span className="meta-label">HOST: </span>
+                <code className="meta-code">{urlResult.host || "—"}</code>
+              </div>
+              <div>
+                <span className="meta-label">TRANSPORT: </span>
+                <span className="meta-val">
+                  {urlResult.scheme ? urlResult.scheme.toUpperCase() : "—"}
+                  {urlResult.port ? `:${urlResult.port}` : ""}
+                </span>
+              </div>
+              <div>
+                <span className="meta-label">ENTROPY: </span>
+                <span className="meta-val" style={{ fontFamily: "var(--mono)" }}>{urlResult.entropy}/5.0</span>
+              </div>
+              {urlResult.brand_impersonation && (
+                <div>
+                  <span className="meta-label">BRAND LURE: </span>
+                  <span style={{ color: "var(--redl)", fontWeight: 700 }}>{urlResult.brand_impersonation.toUpperCase()}</span>
+                </div>
+              )}
+              {urlResult.punycode_decoded && (
+                <div>
+                  <span className="meta-label">IDN DECODED: </span>
+                  <code className="meta-code" style={{ color: "var(--amberl)" }}>{urlResult.punycode_decoded}</code>
+                </div>
+              )}
+            </div>
+
+            {urlResult.factors.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {urlResult.factors.map((f, idx) => (
+                  <div
+                    key={`${f.name}-${idx}`}
+                    style={{
+                      display: "flex",
+                      alignItems: "baseline",
+                      flexWrap: "wrap",
+                      gap: "4px 8px",
+                      fontSize: 11,
+                      padding: "6px 8px",
+                      borderRadius: 4,
+                      background: "var(--bg0)",
+                      border: "1px solid var(--border-dim)",
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontFamily: "var(--mono)",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        minWidth: 34,
+                        color: f.impact > 0 ? "var(--redl)" : "var(--teall)",
+                      }}
+                    >
+                      {f.impact > 0 ? `+${f.impact}` : f.impact}
+                    </span>
+                    <span style={{ fontWeight: 600, color: "var(--tx0)", minWidth: 150 }}>{f.name}</span>
+                    <span style={{ color: "var(--tx2)", flex: "1 1 200px", minWidth: 0, overflowWrap: "anywhere" }}>{f.desc}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div style={{ fontSize: 11, color: "var(--tx1)" }}>
+              <strong style={{ color: "var(--tx0)" }}>Recommendation:</strong> {urlResult.recommendation}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Manual IOC Lookup (supports exact IP, CIDR range hit, subdomain match, MD5/SHA256) */}

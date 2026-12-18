@@ -26,6 +26,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono             = { version = "0.4", features = ["serde"] }
 uuid               = { version = "1",   features = ["v4", "serde"] }
 blake3             = "1"
+sha2               = "0.10"
 
 [profile.release]
 opt-level     = 3

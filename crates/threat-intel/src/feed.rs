@@ -32,11 +32,53 @@ pub async fn fetch_urlhaus(store: &IocStore) -> Result<usize> {
     Ok(count)
 }
 
+pub fn custom_iocs_path() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("AEGIS_DATA_DIR") {
+        return std::path::PathBuf::from(dir).join("custom_iocs.json");
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return std::path::PathBuf::from(local).join("Aegis-Guard").join("custom_iocs.json");
+        }
+        return std::path::PathBuf::from("C:\\ProgramData\\Aegis-Guard\\custom_iocs.json");
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let p = std::path::PathBuf::from(home).join(".local/share/aegis-guard/custom_iocs.json");
+            return p;
+        }
+        std::path::PathBuf::from("/var/lib/aegis/custom_iocs.json")
+    }
+}
+
+pub fn load_custom_entries() -> Result<Vec<ThreatEntry>> {
+    let path = custom_iocs_path();
+    if !path.exists() {
+        let legacy = std::path::Path::new("/var/lib/aegis/custom_iocs.json");
+        if legacy.exists() {
+            let raw = std::fs::read_to_string(legacy)?;
+            return Ok(serde_json::from_str(&raw).unwrap_or_default());
+        }
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
+pub fn save_custom_entries(entries: &[ThreatEntry]) -> Result<()> {
+    let path = custom_iocs_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(entries)?)?;
+    Ok(())
+}
+
 pub fn load_custom(store: &IocStore) -> Result<usize> {
-    let path = "/var/lib/aegis/custom_iocs.json";
-    if !std::path::Path::new(path).exists() { return Ok(0); }
-    let raw = std::fs::read_to_string(path)?;
-    let entries: Vec<ThreatEntry> = serde_json::from_str(&raw)?;
+    let entries = load_custom_entries()?;
+    if entries.is_empty() { return Ok(0); }
     let count = store.ingest(entries)?;
     info!("custom IOC feed loaded: {} entries", count);
     Ok(count)

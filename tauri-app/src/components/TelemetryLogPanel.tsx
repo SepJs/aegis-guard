@@ -255,7 +255,7 @@ export default function TelemetryLogPanel() {
             </button>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "120px 120px 70px 1fr 180px auto", gap: 8, alignItems: "center" }}>
+          <div className="eval-form-grid">
             <div>
               <label style={{ display: "block", fontSize: 8, color: "var(--tx2)", marginBottom: 2 }}>PROCESS</label>
               <input
@@ -618,33 +618,36 @@ export default function TelemetryLogPanel() {
         </div>
       </div>
 
-      {/* Table Header */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "68px 72px 110px 175px 96px 86px 1fr 24px",
-          padding: "5px 14px",
-          fontSize: 9,
-          color: "var(--tx2)",
-          letterSpacing: "0.08em",
-          textTransform: "uppercase",
-          borderBottom: "1px solid var(--border)",
-          background: "var(--bg1)",
-          flexShrink: 0,
-        }}
-      >
-        <span>TIME</span>
-        <span>PRIORITY</span>
-        <span>EVENT TYPE</span>
-        <span>LINEAGE (PARENT ➔ PROC)</span>
-        <span>RISK SCORE</span>
-        <span>VERDICT</span>
-        <span>DETAIL & TELEMETRY NOTES</span>
-        <span></span>
-      </div>
+      {/* Table Header & Stream */}
+      <div className="table-scroll-x">
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "68px 72px 110px 175px 96px 86px 1fr 24px",
+            minWidth: 840,
+            padding: "5px 14px",
+            fontSize: 9,
+            color: "var(--tx2)",
+            letterSpacing: "0.08em",
+            textTransform: "uppercase",
+            borderBottom: "1px solid var(--border)",
+            background: "var(--bg1)",
+            flexShrink: 0,
+            gap: 6,
+          }}
+        >
+          <span>TIME</span>
+          <span>PRIORITY</span>
+          <span>EVENT TYPE</span>
+          <span>LINEAGE (PARENT ➔ PROC)</span>
+          <span>RISK SCORE</span>
+          <span>VERDICT</span>
+          <span>DETAIL &amp; TELEMETRY NOTES</span>
+          <span></span>
+        </div>
 
-      {/* Telemetry Event Stream */}
-      <div className="journal-list">
+        {/* Telemetry Event Stream */}
+        <div className="journal-list" style={{ minWidth: 840 }}>
         {filteredEvents.length === 0 ? (
           <div className="empty-state">
             <div className="empty-icon">☵</div>
@@ -925,6 +928,7 @@ export default function TelemetryLogPanel() {
             );
           })
         )}
+        </div>
       </div>
     </div>
   );
