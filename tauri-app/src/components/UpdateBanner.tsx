@@ -42,9 +42,9 @@ export default function UpdateBanner() {
         if (r.auto_update_enabled !== undefined) setAutoUpdate(r.auto_update_enabled);
       } else {
         setInfo({
-          current_version: "1.2.0",
+          current_version: "1.3.0",
           engine_version: "4.6.0-LINUX",
-          latest_version: "1.2.0",
+          latest_version: "1.3.0",
           update_available: false,
           release_url: "https://github.com/SepJs/aegis-guard/releases",
           release_notes: "Live Linux /proc, Go packet bridge, & real-time AV engine active.",
@@ -54,9 +54,9 @@ export default function UpdateBanner() {
       setDismissed(false);
     } catch {
       setInfo({
-        current_version: "1.2.0",
+        current_version: "1.3.0",
         engine_version: "4.6.0-LINUX",
-        latest_version: "1.2.0",
+        latest_version: "1.3.0",
         update_available: false,
         release_url: "",
         release_notes: "Latest security signatures active.",
@@ -111,10 +111,10 @@ export default function UpdateBanner() {
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
           <div style={{ display: "flex", flexDirection: "column" }}>
             <span style={{ fontWeight: 700, fontSize: 11, color: hasUpdate ? "var(--vl)" : "var(--teall)" }}>
-              {hasUpdate ? `Update Available (${info.latest_version})` : `Up to Date (v${info.current_version || "1.2.0"})`}
+              {hasUpdate ? `Update Available (${info.latest_version})` : `Up to Date (v${info.current_version || "1.3.0"})`}
             </span>
             <span style={{ fontSize: 10, color: "var(--tx2)", fontFamily: "var(--mono)" }}>
-              v{info.current_version || "1.2.0"} · {info.engine_version || "4.6.0-LINUX"}
+              v{info.current_version || "1.3.0"} · {info.engine_version || "4.6.0-LINUX"}
             </span>
           </div>
           <button
@@ -173,7 +173,7 @@ export default function UpdateBanner() {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div className="sidebar-meta-line">
-        <span>v{info?.current_version || "1.2.0"} · 4.6.0</span>
+        <span>v{info?.current_version || "1.3.0"} · 4.6.0</span>
         <button
           type="button"
           onClick={toggleAutoUpdate}

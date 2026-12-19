@@ -1593,7 +1593,7 @@ export function analyzeUrlOrLink(
   }
 
   // 3. Credential @ Userinfo Spoofing (e.g., https://apple.com@evil.xyz)
-  if (parsed.username || parsed.password || /https?:\/\/[^/]*@/i.test(withScheme)) {
+  if (parsed.username || parsed.password || /^[^:/?#]+:\/\/[^/?#]*@/i.test(withScheme)) {
     score += 58;
     flags.push("USERINFO_SPOOFING");
     factors.push({ name: "Credential Trap (@ Spoof)", impact: 58, desc: "URL contains '@' userinfo before host to disguise destination domain" });

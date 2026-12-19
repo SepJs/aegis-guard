@@ -24,7 +24,7 @@ done
 echo -e "${VIOLET}${BOLD}"
 echo "  ┌─────────────────────────────────────────────┐"
 echo "  │       AEGIS-GUARD — LINUX INSTALLER         │"
-echo "  │               Version 1.2.0                 │"
+echo "  │               Version 1.3.0                 │"
 echo "  └─────────────────────────────────────────────┘"
 echo -e "${RESET}"
 
@@ -345,7 +345,7 @@ UDESK
 fi
 
 echo ""
-echo -e "${GREEN}${BOLD}━━━ Aegis-Guard v1.2.0 Installation Complete ━━━${RESET}"
+echo -e "${GREEN}${BOLD}━━━ Aegis-Guard v1.3.0 Installation Complete ━━━${RESET}"
 echo -e "  Console mode (any terminal): ${CYAN}aegis-guard --console${RESET}  (http://127.0.0.1:3000)"
 echo -e "  Desktop UI:                  ${CYAN}aegis-guard --desktop${RESET}  (or aegis-guard-desktop)"
 [ -f /usr/local/bin/aegis-installer ] && echo -e "  GTK3 GUI Installer:          ${CYAN}aegis-installer --gui${RESET}"

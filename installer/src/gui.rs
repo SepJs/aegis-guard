@@ -168,7 +168,7 @@ fn build_installer_window(app: &gtk::Application, default_mode: InstallMode) {
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("Aegis-Guard v1.2.0 — Cross-Platform Installer")
+        .title("Aegis-Guard v1.3.0 — Cross-Platform Installer")
         .default_width(760)
         .default_height(640)
         .resizable(true)
@@ -195,7 +195,7 @@ fn build_installer_window(app: &gtk::Application, default_mode: InstallMode) {
     }
 
     let title_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    let title_lbl = gtk::Label::new(Some("Aegis-Guard Setup (v1.2.0)"));
+    let title_lbl = gtk::Label::new(Some("Aegis-Guard Setup (v1.3.0)"));
     title_lbl.set_xalign(0.0);
     title_lbl.style_context().add_class("aegis-title");
 
@@ -360,7 +360,7 @@ fn build_installer_window(app: &gtk::Application, default_mode: InstallMode) {
     log_view.set_cursor_visible(false);
     log_view.set_wrap_mode(gtk::WrapMode::WordChar);
     if let Some(buf) = log_view.buffer() {
-        buf.set_text("Welcome to Aegis-Guard v1.2.0 Cross-Platform GTK Installer.\nClick 'Install Aegis-Guard' to build, configure shortcuts, and verify binaries.\n");
+        buf.set_text("Welcome to Aegis-Guard v1.3.0 Cross-Platform GTK Installer.\nClick 'Install Aegis-Guard' to build, configure shortcuts, and verify binaries.\n");
     }
 
     let scroller = gtk::ScrolledWindow::builder()

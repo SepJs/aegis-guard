@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# aegis.sh — Cross-Platform Console & Desktop Launcher for Aegis-Guard v1.2.0
+# aegis.sh — Cross-Platform Console & Desktop Launcher for Aegis-Guard v1.3.0
 #
 # Usage:
 #   bash aegis.sh               auto-detect desktop binary vs console server
@@ -29,7 +29,7 @@ for arg in "$@"; do
         --open)                     OPEN_BROWSER=1 ;;
         --net)                      export AEGIS_NET=1 ;;
         -h|--help)
-            echo "Aegis-Guard v1.2.0 Launcher"
+            echo "Aegis-Guard v1.3.0 Launcher"
             echo "Usage: bash aegis.sh [--desktop | --console] [--open] [--net]"
             exit 0
             ;;
@@ -38,7 +38,7 @@ done
 
 echo -e "${VIOLET}${BOLD}"
 echo "  ┌─────────────────────────────────────────────┐"
-echo "  │                              AEGIS-GUARD v1.2.0                                      │"
+echo "  │                              AEGIS-GUARD v1.3.0                                      │"
 echo "  │          Endpoint Security & Network IDS Suite               │"
 echo "  └─────────────────────────────────────────────┘"
 echo -e "${RESET}"

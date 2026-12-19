@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v1.2.0)"
+        description: "Release tag to build and publish (e.g. v1.3.0)"
         required: true
-        default: "v1.2.0"
+        default: "v1.3.0"
 
 permissions:
   contents: write
@@ -336,6 +336,8 @@ jobs:
     needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-22.04
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist-artifacts
@@ -372,19 +374,6 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: false
-          body: |
-            ## Aegis-Guard ${{ steps.meta.outputs.tag }} — Downloads
-
-            | Platform | File | Install / Run |
-            |---|---|---|
-            | **Linux Universal (AppImage)** | `Aegis-Guard_*_amd64.AppImage` | `chmod +x Aegis-Guard_*_amd64.AppImage && ./Aegis-Guard_*_amd64.AppImage` |
-            | **Debian / Ubuntu / Mint / Kali (APT)** | `Aegis-Guard_*_amd64.deb` | `sudo apt install ./Aegis-Guard_*_amd64.deb` |
-            | **Fedora / RHEL / openSUSE (RPM)** | `Aegis-Guard_*_x86_64.rpm` | `sudo dnf install ./Aegis-Guard_*_x86_64.rpm` |
-            | **Arch / Manjaro / EndeavourOS** | `aegis-guard-*-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./aegis-guard-*-1-x86_64.pkg.tar.zst` |
-            | **Windows 64-bit (Win64)** | `Aegis-Guard_*_win64-setup.exe` | Run the 64-bit Windows installer |
-            | **Windows 32-bit (Win32)** | `Aegis-Guard_*_win32-setup.exe` | Run the 32-bit Windows installer |
-            | **macOS Universal (Apple Silicon & Intel)** | `Aegis-Guard_*_macos-universal.dmg` | Open `.dmg` and drag **Aegis-Guard** to Applications |
-
-            Verify binary integrity with `sha256sum -c SHA256SUMS.txt`.
+          body_path: RELEASE_NOTES.md
           files: |
             dist-artifacts/*

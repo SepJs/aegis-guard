@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Aegis-Guard Windows Console & Native Desktop Automated Installer (v1.2.0)
+    Aegis-Guard Windows Console & Native Desktop Automated Installer (v1.3.0)
     Supports both headless console server mode (-ConsoleOnly) and full Rust + Go + Tauri desktop deployment.
 #>
 
@@ -15,7 +15,7 @@ $ErrorActionPreference = "Stop"
 function Write-Banner {
     Clear-Host
     Write-Host "  ================================================================" -ForegroundColor Magenta
-    Write-Host "       AEGIS-GUARD -- WINDOWS INSTALLER (v1.2.0)                  " -ForegroundColor Cyan
+    Write-Host "       AEGIS-GUARD -- WINDOWS INSTALLER (v1.3.0)                  " -ForegroundColor Cyan
     Write-Host "    Endpoint Telemetry + Go Packet Observer + Console/Desktop UI  " -ForegroundColor White
     Write-Host "  ================================================================" -ForegroundColor Magenta
     Write-Host ""
@@ -264,7 +264,7 @@ try {
 
 Write-Host ""
 Write-Host "================================================================" -ForegroundColor Green
-Write-Host "     AEGIS-GUARD v1.2.0 INSTALLATION COMPLETED                  " -ForegroundColor Green
+Write-Host "     AEGIS-GUARD v1.3.0 INSTALLATION COMPLETED                  " -ForegroundColor Green
 Write-Host "================================================================" -ForegroundColor Green
 Write-Host "  Console Command:   aegis-guard (in any new CMD/PowerShell)" -ForegroundColor White
 Write-Host "  Install Folder:    $InstallRoot" -ForegroundColor White

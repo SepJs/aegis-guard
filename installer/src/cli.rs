@@ -6,7 +6,7 @@ use crate::ops::{detect_environment, run_install, InstallConfig, InstallMode, Pr
 pub fn run_cli(auto_yes: bool, force_console: bool) -> anyhow::Result<()> {
     let env_info = detect_environment();
     println!("================================================");
-    println!("       AEGIS-GUARD INSTALLER v1.2.0 (CLI)       ");
+    println!("       AEGIS-GUARD INSTALLER v1.3.0 (CLI)       ");
     println!("================================================");
     println!(
         "Platform: {} ({}) | Target: {}",

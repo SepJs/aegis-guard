@@ -502,7 +502,12 @@ test("analyzeUrlOrLink accurately classifies safe HTTPS, brand phishing, homogra
   const tiRes = analyzeUrlOrLink("https://api.cobalt-strike.bad/beacon", feed);
   assert.ok(tiRes.risk_score >= 85);
   assert.ok(tiRes.flags.includes("THREAT_INTEL_HIT"));
+
+  // Legitimate '@' in path or query string must not trigger USERINFO_SPOOFING
+  const mediumRes = analyzeUrlOrLink("https://medium.com/@author/security-guide", feed);
+  assert.ok(!mediumRes.flags.includes("USERINFO_SPOOFING"));
+  assert.equal(mediumRes.verdict, "SAFE");
+
+  const queryEmailRes = analyzeUrlOrLink("https://example.com/contact?email=user@example.com", feed);
+  assert.ok(!queryEmailRes.flags.includes("USERINFO_SPOOFING"));
 });
-
-
-

@@ -726,7 +726,7 @@ export default function SettingsPanel() {
           <div>
             <span style={{ color: "var(--tx2)" }}>Version: </span>
             <span className="mono" style={{ color: "var(--tx0)", fontWeight: 600 }}>
-              v{runtimeInfo?.app_version || "1.2.0"} ({runtimeInfo?.engine_version || "4.6.0"})
+              v{runtimeInfo?.app_version || "1.3.0"} ({runtimeInfo?.engine_version || "4.6.0"})
             </span>
           </div>
           <div>

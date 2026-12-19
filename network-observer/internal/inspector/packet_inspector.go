@@ -647,7 +647,7 @@ func (p *PacketInspector) AnalyzeUrl(rawUrl string) UrlVerdict {
 		flags = append(flags, "CLOUD_METADATA_SSRF")
 		factors = append(factors, UrlAnalysisFactor{Name: "Cloud Metadata SSRF", Impact: 82, Desc: "Targets cloud instance metadata endpoint"})
 	}
-	if parsed.User != nil || strings.Contains(withScheme, "@") {
+	if parsed.User != nil {
 		score += 58
 		flags = append(flags, "USERINFO_SPOOFING")
 		factors = append(factors, UrlAnalysisFactor{Name: "Credential Trap (@ Spoof)", Impact: 58, Desc: "Contains '@' userinfo prefix disguising destination host"})
@@ -722,7 +722,7 @@ func (p *PacketInspector) AnalyzeUrl(rawUrl string) UrlVerdict {
 		flags = append(flags, "HIGH_HOST_ENTROPY")
 		factors = append(factors, UrlAnalysisFactor{Name: "High Hostname Entropy (DGA)", Impact: 24, Desc: fmt.Sprintf("Hostname entropy %.2f suggests DGA infrastructure", ent)})
 	}
-	if portPtr != nil {
+	if portPtr != nil && *portPtr > 0 && *portPtr <= 65535 {
 		if _, bad := knownC2Ports[uint16(*portPtr)]; bad {
 			score += 40
 			flags = append(flags, "NONSTANDARD_C2_PORT")

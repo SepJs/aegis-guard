@@ -27,7 +27,7 @@ import {
   verifyAuditChainEntries,
 } from "./server-security";
 
-const APP_VERSION = "1.2.0";
+const APP_VERSION = "1.3.0";
 const ENGINE_VERSION = "4.6.0-LINUX";
 
 const app = express();
@@ -2909,7 +2909,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
                   malwareResultsStore.unshift(scanned);
                   if (scanned.is_infected) {
                     promoteProcessAvHit(
-                      { pid: 0, ppid: 1, uid: 0, gid: 0, name: entry.name, state: "S", state_label: "File", cpu_pct: 0, mem_rss_kb: 0, mem_pct: 0, threads: 1, cmdline: [full], exe: full, cwd: hd, start_time: Date.now() },
+                      { pid: 0, ppid: 1, uid: 0, gid: 0, name: entry.name, state: "S", state_label: "File", cpu_pct: 0, cpu_ticks: 0, mem_rss_kb: 0, mem_pct: 0, threads: 1, fd_count: 0, io_read_bytes: 0, io_write_bytes: 0, cmdline: [full], exe: full, cwd: hd, start_time: Date.now() },
                       {
                         infected: true,
                         suspicious: false,

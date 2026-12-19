@@ -550,7 +550,7 @@ pub fn run_install(cfg: InstallConfig, tx: Sender<ProgressMsg>) {
     let _ = tx.send(ProgressMsg::Finished {
         success: true,
         summary: format!(
-            "Aegis-Guard v1.2.0 ({}) installed cleanly into {}.",
+            "Aegis-Guard v1.3.0 ({}) installed cleanly into {}.",
             mode_label,
             source_dir.display()
         ),

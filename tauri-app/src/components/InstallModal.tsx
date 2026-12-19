@@ -53,7 +53,7 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
       remote:
         'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SepJs/aegis-guard/main/installers/install-windows.ps1 | iex"',
       guiLocal:
-        "Aegis-Guard_1.2.0_win64-setup.exe   # Or Aegis-Guard_1.2.0_win32-setup.exe",
+        "Aegis-Guard_1.3.0_win64-setup.exe   # Or Aegis-Guard_1.3.0_win32-setup.exe",
       consoleLocal: ".\\installers\\install-windows.ps1 -ConsoleOnly",
       file: "install-windows.bat",
       packages: "Win64 Setup (.exe) • Win32 Setup (.exe)",
@@ -72,7 +72,7 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
     if (os === "windows") {
       content = [
         "@echo off",
-        "title Aegis-Guard Windows Installer (v1.2.0)",
+        "title Aegis-Guard Windows Installer (v1.3.0)",
         "net session >nul 2>&1",
         "if %errorLevel% neq 0 (",
         '  powershell -NoProfile -Command "Start-Process \'%~f0\' -Verb RunAs"',
@@ -140,7 +140,7 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
               Official Release Packages &amp; Installer
             </h2>
             <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--tx2)" }}>
-              Clean native builds for AppImage, APT, RPM, Arch, Win64, Win32 &amp; macOS (v1.2.0)
+              Clean native builds for AppImage, APT, RPM, Arch, Win64, Win32 &amp; macOS (v1.3.0)
             </p>
           </div>
           <button

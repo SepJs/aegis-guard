@@ -149,7 +149,9 @@ func readProcNetArp() []inspector.ArpSample {
 			if lpar >= 0 && rpar > lpar && atIdx > rpar {
 				ip := line[lpar+1 : rpar]
 				rest := line[atIdx+4:]
-				mac := strings.Fields(rest)[0]
+				macFields := strings.Fields(rest)
+				if len(macFields) == 0 { continue }
+				mac := macFields[0]
 				dev := ""
 				if onIdx > atIdx {
 					devFields := strings.Fields(line[onIdx+4:])

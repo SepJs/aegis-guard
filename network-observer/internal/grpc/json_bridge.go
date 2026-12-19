@@ -169,8 +169,12 @@ func executeBlockIP(ip string) {
 		_ = exec.Command("netsh", "advfirewall", "firewall", "add", "rule", fmt.Sprintf("name=%s-in", ruleName), "dir=in", "action=block", fmt.Sprintf("remoteip=%s", ip)).Run()
 		_ = exec.Command("netsh", "advfirewall", "firewall", "add", "rule", fmt.Sprintf("name=%s-out", ruleName), "dir=out", "action=block", fmt.Sprintf("remoteip=%s", ip)).Run()
 	case "linux":
-		_ = exec.Command("iptables", "-A", "INPUT", "-s", ip, "-j", "DROP").Run()
-		_ = exec.Command("iptables", "-A", "OUTPUT", "-d", ip, "-j", "DROP").Run()
+		bin := "iptables"
+		if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
+			bin = "ip6tables"
+		}
+		_ = exec.Command(bin, "-A", "INPUT", "-s", ip, "-j", "DROP").Run()
+		_ = exec.Command(bin, "-A", "OUTPUT", "-d", ip, "-j", "DROP").Run()
 	default:
 		slog.Info("IP recorded in user-space blocklist on "+runtime.GOOS, "ip", ip)
 	}
@@ -183,8 +187,12 @@ func executeUnblockIP(ip string) {
 		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", fmt.Sprintf("name=%s-in", ruleName)).Run()
 		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", fmt.Sprintf("name=%s-out", ruleName)).Run()
 	case "linux":
-		_ = exec.Command("iptables", "-D", "INPUT", "-s", ip, "-j", "DROP").Run()
-		_ = exec.Command("iptables", "-D", "OUTPUT", "-d", ip, "-j", "DROP").Run()
+		bin := "iptables"
+		if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
+			bin = "ip6tables"
+		}
+		_ = exec.Command(bin, "-D", "INPUT", "-s", ip, "-j", "DROP").Run()
+		_ = exec.Command(bin, "-D", "OUTPUT", "-d", ip, "-j", "DROP").Run()
 	default:
 		slog.Info("IP removed from user-space blocklist on "+runtime.GOOS, "ip", ip)
 	}

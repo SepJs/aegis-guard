@@ -53,7 +53,7 @@ export default function Sidebar({
           </div>
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="brand-name">AEGIS-GUARD</div>
-            <div className="brand-sub">v1.2.0 · Endpoint IDS</div>
+            <div className="brand-sub">v1.3.0 · Endpoint IDS</div>
           </div>
           {onClose && (
             <button

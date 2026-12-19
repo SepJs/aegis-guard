@@ -2556,7 +2556,7 @@ pub fn analyze_url(url: String) -> Res<serde_json::Value> {
         .map(|(s, r)| (s.to_lowercase(), r))
         .unwrap_or(("https".into(), refanged.as_str()));
 
-    let (authority, path_q) = match after_scheme.find('/') {
+    let (authority, path_q) = match after_scheme.find(|c| c == '/' || c == '?' || c == '#') {
         Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
         None => (after_scheme, "/"),
     };

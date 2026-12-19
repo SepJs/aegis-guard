@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
     let force_console = args.iter().any(|a| a == "--console");
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("Aegis-Guard v1.2.0 Cross-Platform GTK Installer");
+        println!("Aegis-Guard v1.3.0 Cross-Platform GTK Installer");
         println!("Usage: aegis-installer [--gui | --cli] [--desktop | --console] [--yes]");
         return Ok(());
     }

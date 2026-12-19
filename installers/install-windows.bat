@@ -1,5 +1,5 @@
 @echo off
-title Aegis-Guard Windows Installer (v1.2.0)
+title Aegis-Guard Windows Installer (v1.3.0)
 setlocal
 cd /d "%~dp0"
 

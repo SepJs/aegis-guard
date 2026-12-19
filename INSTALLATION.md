@@ -1,19 +1,20 @@
-# Aegis-Guard — Installation Guide (v1.2.0)
+# Aegis-Guard — Installation Guide (v1.3.0)
 
 Aegis-Guard supports **Console Mode** (headless/terminal web server on port `3000` with live host telemetry, antivirus scanning, and Go/kernel network inspection) and **Desktop Mode** (native Tauri v2 desktop window + background system daemons) across **Linux, macOS, and Windows**.
 
 ---
 
-## 1. Cross-Platform GTK3 GUI Installer (Recommended)
+## 1. Official Prebuilt Packages (Recommended)
 
-Launch the visual GTK3 setup wizard from the cloned repository (auto-installs GTK3/Rust build headers on Linux & macOS):
-```bash
-bash install-gui.sh
-```
-Or download the prebuilt GTK3 installer for your OS from **GitHub Releases**:
-- **Windows**: `aegis-installer-gtk-windows-amd64.zip` → extract and double-click `aegis-installer.exe`
-- **Linux**: `aegis-installer-gtk-linux-amd64` → `chmod +x ./aegis-installer-gtk-linux-amd64 && ./aegis-installer-gtk-linux-amd64`
-- **macOS**: `aegis-installer-gtk-macos.tar.gz` → extract and run `./aegis-installer`
+Download one of the 7 official **v1.3.0** packages from **GitHub Releases** (and verify with `sha256sum -c SHA256SUMS.txt`):
+- **Linux Universal**: `Aegis-Guard_1.3.0_amd64.AppImage`
+- **Debian / Ubuntu (APT)**: `Aegis-Guard_1.3.0_amd64.deb`
+- **Fedora / RHEL / openSUSE (RPM)**: `Aegis-Guard_1.3.0_x86_64.rpm`
+- **Arch / Manjaro**: `aegis-guard-1.3.0-1-x86_64.pkg.tar.zst`
+- **Windows 64-bit / 32-bit**: `Aegis-Guard_1.3.0_win64-setup.exe` / `Aegis-Guard_1.3.0_win32-setup.exe`
+- **macOS Universal**: `Aegis-Guard_1.3.0_macos-universal.dmg`
+
+You can also install from source using the platform scripts or visual GTK3 wizard (`bash install-gui.sh`):
 
 | Platform | Console Mode | Desktop Mode | CLI Command Installed |
 |----------|--------------|--------------|-----------------------|
