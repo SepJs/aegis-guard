@@ -23,7 +23,7 @@ for cand in \
     fi
 done
 
-echo -e "${VIOLET}${BOLD}Aegis-Guard v1.3.0 — GTK3 Graphical Installer Bootstrap${RESET}"
+echo -e "${VIOLET}${BOLD}Aegis-Guard v1.3.1 — GTK3 Graphical Installer Bootstrap${RESET}"
 
 # 2. Ensure GTK3 development libraries are available on Linux/macOS
 OS="$(uname -s)"

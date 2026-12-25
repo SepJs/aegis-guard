@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Install Aegis-Guard (GTK GUI)
-Comment=Launch the Cross-Platform Aegis-Guard v1.3.0 Graphical Installer
+Comment=Launch the Cross-Platform Aegis-Guard v1.3.1 Graphical Installer
 Exec=bash -c 'DIR="$(cd "$(dirname "%k")/.." && pwd)"; exec bash "$DIR/install-gui.sh"'
 Icon=system-software-install
 Terminal=true

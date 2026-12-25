@@ -1,4 +1,4 @@
-# Aegis-Guard — Installation Guide (v1.3.0)
+# Aegis-Guard — Installation Guide (v1.3.1)
 
 Aegis-Guard supports **Console Mode** (headless/terminal web server on port `3000` with live host telemetry, antivirus scanning, and Go/kernel network inspection) and **Desktop Mode** (native Tauri v2 desktop window + background system daemons) across **Linux, macOS, and Windows**.
 
@@ -6,13 +6,13 @@ Aegis-Guard supports **Console Mode** (headless/terminal web server on port `300
 
 ## 1. Official Prebuilt Packages (Recommended)
 
-Download one of the 7 official **v1.3.0** packages from **GitHub Releases** (and verify with `sha256sum -c SHA256SUMS.txt`):
-- **Linux Universal**: `Aegis-Guard_1.3.0_amd64.AppImage`
-- **Debian / Ubuntu (APT)**: `Aegis-Guard_1.3.0_amd64.deb`
-- **Fedora / RHEL / openSUSE (RPM)**: `Aegis-Guard_1.3.0_x86_64.rpm`
-- **Arch / Manjaro**: `aegis-guard-1.3.0-1-x86_64.pkg.tar.zst`
-- **Windows 64-bit / 32-bit**: `Aegis-Guard_1.3.0_win64-setup.exe` / `Aegis-Guard_1.3.0_win32-setup.exe`
-- **macOS Universal**: `Aegis-Guard_1.3.0_macos-universal.dmg`
+Download one of the 7 official **v1.3.1** packages from **GitHub Releases** (and verify with `sha256sum -c SHA256SUMS.txt`):
+- **Linux Universal**: `Aegis-Guard_1.3.1_amd64.AppImage`
+- **Debian / Ubuntu (APT)**: `Aegis-Guard_1.3.1_amd64.deb`
+- **Fedora / RHEL / openSUSE (RPM)**: `Aegis-Guard_1.3.1_x86_64.rpm`
+- **Arch / Manjaro**: `aegis-guard-1.3.1-1-x86_64.pkg.tar.zst`
+- **Windows 64-bit / 32-bit**: `Aegis-Guard_1.3.1_win64-setup.exe` / `Aegis-Guard_1.3.1_win32-setup.exe`
+- **macOS Universal**: `Aegis-Guard_1.3.1_macos-universal.dmg`
 
 You can also install from source using the platform scripts or visual GTK3 wizard (`bash install-gui.sh`):
 

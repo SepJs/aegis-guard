@@ -23,7 +23,7 @@ done
 echo -e "${VIOLET}${BOLD}"
 echo "  ┌─────────────────────────────────────────────┐"
 echo "  │       AEGIS-GUARD — macOS INSTALLER         │"
-echo "  │               Version 1.3.0                 │"
+echo "  │               Version 1.3.1                 │"
 echo "  └─────────────────────────────────────────────┘"
 echo -e "${RESET}"
 
@@ -172,7 +172,7 @@ chmod 755 "${BIN_TARGET}/aegis-guard-desktop"
 [ -f target/release/aegis-installer ] && install -m 755 target/release/aegis-installer "${BIN_TARGET}/"
 
 echo ""
-echo -e "${GREEN}${BOLD}━━━ Aegis-Guard v1.3.0 macOS Setup Complete ━━━${RESET}"
+echo -e "${GREEN}${BOLD}━━━ Aegis-Guard v1.3.1 macOS Setup Complete ━━━${RESET}"
 echo -e "  Console mode: ${CYAN}aegis-guard --console${RESET}  (http://127.0.0.1:3000)"
 if [ -d "$APP_BUNDLE_DST" ]; then
     echo -e "  Desktop App:  ${CYAN}open /Applications/Aegis-Guard.app${RESET}"

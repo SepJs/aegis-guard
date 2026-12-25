@@ -1,6 +1,6 @@
 # Aegis-Guard
 
-[![Version](https://img.shields.io/badge/Version-1.3.0-0d9488?style=flat-square)](https://github.com/SepJs/aegis-guard/releases)
+[![Version](https://img.shields.io/badge/Version-1.3.1-0d9488?style=flat-square)](https://github.com/SepJs/aegis-guard/releases)
 [![Core Engine](https://img.shields.io/badge/Engine-v4.6.0-6366f1?style=flat-square)](https://github.com/SepJs/aegis-guard)
 [![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-blue?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20macOS%20%7C%20Windows-orange?style=flat-square)](https://github.com/SepJs/aegis-guard/releases)
@@ -15,19 +15,19 @@
 - **Deep Link / URL Analyzer** — Instant phishing, homograph/Punycode, brand impersonation, defanged IOC, double-extension payload, and Threat Intel reputation checks inside **Threat Intel** and **Network & IDS**.
 - **Tamper-Evident Audit Chain** — Hash-chained remediation logs (SHA-256 / BLAKE3) with strict kernel/system PID protection.
 
-## Downloads (v1.3.0)
+## Downloads (v1.3.1)
 
 Get the latest release from [GitHub Releases](https://github.com/SepJs/aegis-guard/releases):
 
 | Platform | Artifact | Install |
 | --- | --- | --- |
-| **Linux (Universal)** | `Aegis-Guard_1.3.0_amd64.AppImage` | `chmod +x Aegis-Guard_1.3.0_amd64.AppImage && ./Aegis-Guard_1.3.0_amd64.AppImage` |
-| **Debian / Ubuntu / Mint / Kali** | `Aegis-Guard_1.3.0_amd64.deb` | `sudo apt install ./Aegis-Guard_1.3.0_amd64.deb` |
-| **Fedora / RHEL / openSUSE** | `Aegis-Guard_1.3.0_x86_64.rpm` | `sudo dnf install ./Aegis-Guard_1.3.0_x86_64.rpm` |
-| **Arch / Manjaro / EndeavourOS** | `aegis-guard-1.3.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./aegis-guard-1.3.0-1-x86_64.pkg.tar.zst` |
-| **Windows 64-bit** | `Aegis-Guard_1.3.0_win64-setup.exe` | Run the installer |
-| **Windows 32-bit** | `Aegis-Guard_1.3.0_win32-setup.exe` | Run the installer |
-| **macOS Universal** | `Aegis-Guard_1.3.0_macos-universal.dmg` | Open `.dmg` and drag to **Applications** |
+| **Linux (Universal)** | `Aegis-Guard_1.3.1_amd64.AppImage` | `chmod +x Aegis-Guard_1.3.1_amd64.AppImage && ./Aegis-Guard_1.3.1_amd64.AppImage` |
+| **Debian / Ubuntu / Mint / Kali** | `Aegis-Guard_1.3.1_amd64.deb` | `sudo apt install ./Aegis-Guard_1.3.1_amd64.deb` |
+| **Fedora / RHEL / openSUSE** | `Aegis-Guard_1.3.1_x86_64.rpm` | `sudo dnf install ./Aegis-Guard_1.3.1_x86_64.rpm` |
+| **Arch / Manjaro / EndeavourOS** | `aegis-guard-1.3.1-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./aegis-guard-1.3.1-1-x86_64.pkg.tar.zst` |
+| **Windows 64-bit** | `Aegis-Guard_1.3.1_win64-setup.exe` | Run the installer |
+| **Windows 32-bit** | `Aegis-Guard_1.3.1_win32-setup.exe` | Run the installer |
+| **macOS Universal** | `Aegis-Guard_1.3.1_macos-universal.dmg` | Open `.dmg` and drag to **Applications** |
 
 Verify integrity with `sha256sum -c SHA256SUMS.txt`. For source builds and service setup, see [INSTALLATION.md](./INSTALLATION.md).
 
