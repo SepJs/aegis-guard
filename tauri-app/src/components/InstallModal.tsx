@@ -51,12 +51,12 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
     },
     windows: {
       remote:
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SepJs/aegis-guard/main/installers/install-windows.ps1 | iex"',
+        'powershell -NoProfile -STA -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SepJs/aegis-guard/main/installers/install-windows.ps1 | iex"',
       guiLocal:
-        "Aegis-Guard_1.3.0_win64-setup.exe   # Or Aegis-Guard_1.3.0_win32-setup.exe",
-      consoleLocal: ".\\installers\\install-windows.ps1 -ConsoleOnly",
+        "Aegis-Guard_1.3.1_win64-setup.exe   # Native Setup Wizard (or win32-setup.exe)",
+      consoleLocal: ".\\installers\\install-windows.ps1 -Silent -ConsoleOnly",
       file: "install-windows.bat",
-      packages: "Win64 Setup (.exe) • Win32 Setup (.exe)",
+      packages: "Win64 Setup Wizard (.exe) • Win32 Setup Wizard (.exe) • PowerShell Wizard",
     },
   };
 
@@ -72,14 +72,13 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
     if (os === "windows") {
       content = [
         "@echo off",
-        "title Aegis-Guard Windows Installer (v1.3.0)",
+        "title Aegis-Guard Windows Installer (v1.3.1)",
         "net session >nul 2>&1",
         "if %errorLevel% neq 0 (",
         '  powershell -NoProfile -Command "Start-Process \'%~f0\' -Verb RunAs"',
         "  exit /b",
         ")",
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SepJs/aegis-guard/main/installers/install-windows.ps1 | iex"',
-        "pause",
+        'powershell -NoProfile -STA -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/SepJs/aegis-guard/main/installers/install-windows.ps1 | iex"',
         "",
       ].join("\r\n");
     } else if (os === "macos") {
@@ -140,7 +139,7 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
               Official Release Packages &amp; Installer
             </h2>
             <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--tx2)" }}>
-              Clean native builds for AppImage, APT, RPM, Arch, Win64, Win32 &amp; macOS (v1.3.0)
+              Clean native builds for AppImage, APT, RPM, Arch, Win64, Win32 &amp; macOS (v1.3.1)
             </p>
           </div>
           <button
@@ -337,7 +336,9 @@ export default function InstallModal({ onClose }: { onClose: () => void }) {
           }}
         >
           <span style={{ fontSize: 11, color: "var(--tx2)" }}>
-            Includes GTK3 visual wizard, native desktop runtime, and console server (port 3000)
+            {platform === "windows"
+              ? "Includes native Windows Setup Wizard (NSIS / WinForms), desktop runtime, and silent console mode"
+              : "Includes GTK3 visual wizard, native desktop runtime, and console server (port 3000)"}
           </span>
           <button type="button" className="sm-btn" onClick={onClose}>
             Close

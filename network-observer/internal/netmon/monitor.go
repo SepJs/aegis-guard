@@ -19,7 +19,7 @@ import (
 	"github.com/SepJs/aegis-guard/network-observer/internal/rules"
 )
 
-const pollInterval = 500 * time.Millisecond
+const pollInterval = 2000 * time.Millisecond
 
 type Connection struct { Inode uint64; LocalIP net.IP; LocalPort uint16; RemoteIP net.IP; RemotePort uint16; Protocol string; State string; UID uint32 }
 type ProcessConn struct { Connection; PID uint32; Process string }

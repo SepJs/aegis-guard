@@ -193,6 +193,7 @@ export interface ThreatIncident {
   flags?: string[];
   factors?: IncidentFactor[];
   movement_steps?: MovementStep[];
+  occurrence_count?: number;
 }
 
 export interface DebugEntry {
@@ -300,6 +301,70 @@ export interface VirusSignature {
   mitre_technique?: string;
 }
 
+export interface PeSectionInfo {
+  name: string;
+  virtual_size: number;
+  raw_size: number;
+  entropy: number;
+  executable: boolean;
+  writable: boolean;
+  rwx: boolean;
+  suspicious_packer_name: boolean;
+}
+
+export interface ConnectedDevice {
+  id: string;
+  name: string;
+  label: string;
+  device_path: string;
+  mount_point: string | null;
+  bus: "USB" | "Thunderbolt" | "SD/MMC" | "NVMe" | "SATA" | "Network" | "Virtual" | "External" | "Unknown";
+  vendor: string;
+  model: string;
+  serial: string;
+  fstype: string;
+  size: string;
+  removable: boolean;
+  hotplug: boolean;
+  readonly: boolean;
+  noexec: boolean;
+  nosuid: boolean;
+  is_system_mount: boolean;
+  risk_level: "LOW" | "MEDIUM" | "HIGH";
+  risk_reasons: string[];
+  last_scan_ts?: number | null;
+  last_scan_status?: "unscanned" | "clean" | "suspicious" | "infected";
+  last_infected_count?: number;
+  last_suspicious_count?: number;
+  last_files_scanned?: number;
+}
+
+export interface UsbPeripheral {
+  id: string;
+  bus: string;
+  device: string;
+  vendor_product: string;
+  description: string;
+  hid_risk: boolean;
+}
+
+export interface DeviceScanSummary {
+  id: string;
+  device_id: string;
+  device_label: string;
+  mount_point: string;
+  ts: number;
+  duration_ms: number;
+  files_scanned: number;
+  skipped_count: number;
+  infected_count: number;
+  suspicious_count: number;
+  clean_count: number;
+  suspicious_names_count?: number;
+  status: "clean" | "suspicious" | "infected";
+  findings: MalwareScanResult[];
+}
+
 export interface MalwareScanResult {
   id: string;
   target_path: string;
@@ -310,7 +375,6 @@ export interface MalwareScanResult {
   rule_matched: string;
   detection_method: string;
   user_verdict?: string;
-  sandbox_jail_id?: string;
   family?: string;
   category?: string;
   confidence: string;
@@ -320,8 +384,17 @@ export interface MalwareScanResult {
   quarantined: boolean;
   hash_sha256?: string;
   sha256?: string;
+  hash_sha1?: string;
+  hash_md5?: string;
+  format?: string;
+  risk_score?: number;
+  matched_layers?: string[];
+  yara_rules?: string[];
+  deobfuscated_hits?: string[];
+  pe_sections?: PeSectionInfo[];
   indicators: string[];
   remediation_status?: string;
+  remediation_advice?: string;
   quarantine_path?: string;
   scanned_at?: string | number;
   status: string;
@@ -453,14 +526,37 @@ export interface TelemetryEvent {
   suppression_reason?: string;
 }
 
+export interface PlatformInstallPlan {
+  platform: string;
+  arch: string;
+  package_kind: string;
+  requires_elevation: boolean;
+  atomic_replace: boolean;
+  command: string;
+  steps: string[];
+}
+
 export interface UpdateInfo {
   current_version: string;
   engine_version: string;
+  signature_db_version?: string;
   latest_version: string;
   update_available: boolean;
   release_url?: string;
   release_notes?: string;
+  published_at?: string;
+  download_url?: string;
+  download_asset_name?: string;
+  checksums_url?: string;
+  checked_at?: number;
+  source?: "github" | "cache" | "offline" | string;
+  error?: string;
   auto_update_enabled?: boolean;
+  auto_apply_updates?: boolean;
+  channel?: "stable" | "lts" | "canary" | string;
+  check_interval_hours?: number;
+  phase?: string;
+  install_plan?: PlatformInstallPlan | null;
 }
 
 export interface CanaryToken {
@@ -617,12 +713,18 @@ export interface SystemSettings {
   net_admin_enabled: boolean;
   tamper_proof_audit: boolean;
   auto_update_enabled: boolean;
+  auto_apply_updates?: boolean;
+  auto_update_channel?: "stable" | "lts" | "canary";
+  auto_update_interval_hours?: number;
   realtime_av_enabled: boolean;
+  auto_remediation_enabled?: boolean;
+  desktop_notifications_enabled?: boolean;
 }
 
 export interface RuntimeInfo {
   app_version: string;
   engine_version: string;
+  signature_db_version?: string;
   transport: string;
   platform: string;
   arch: string;

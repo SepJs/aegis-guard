@@ -19,14 +19,20 @@ const ENTROPY_FILTER_OPTIONS: SelectOption<string>[] = [
 const SIG_FAMILY_OPTIONS: SelectOption<string>[] = [
   { value: "all", label: "All Families" },
   { value: "TestSample", label: "Test Sample" },
-  { value: "Packer", label: "Packer" },
-  { value: "CoinMiner", label: "CoinMiner" },
-  { value: "WebShell", label: "WebShell" },
+  { value: "USBWorm", label: "USB Worm" },
+  { value: "BadUSB", label: "BadUSB / HID" },
   { value: "Ransomware", label: "Ransomware" },
+  { value: "Wiper", label: "Wiper" },
+  { value: "InfoStealer", label: "InfoStealer" },
   { value: "Rootkit", label: "Rootkit" },
   { value: "Backdoor", label: "Backdoor" },
   { value: "Botnet", label: "Botnet" },
-  { value: "InfoStealer", label: "InfoStealer" },
+  { value: "WebShell", label: "WebShell" },
+  { value: "CoinMiner", label: "CoinMiner" },
+  { value: "Loader", label: "Loader / Dropper" },
+  { value: "Macro", label: "Office Macro" },
+  { value: "Script", label: "Malicious Script" },
+  { value: "Packer", label: "Packer" },
   { value: "Exploit", label: "Exploit" },
   { value: "Trojan", label: "Trojan" },
 ];
@@ -118,6 +124,8 @@ export default function ForensicsPanel() {
   const [sigFilter, setSigFilter] = useState<string>("all");
   const [sigSearch, setSigSearch] = useState("");
   const [expandedResultId, setExpandedResultId] = useState<string | null>(null);
+  const [resultStatusFilter, setResultStatusFilter] = useState<"all" | "infected" | "suspicious" | "clean">("all");
+  const [confirmClearResults, setConfirmClearResults] = useState(false);
 
   // Load AV data
   const loadAvData = useCallback(async () => {
@@ -147,13 +155,16 @@ export default function ForensicsPanel() {
     }
   };
 
-  const handleSendToSandbox = async (id: string) => {
+  const handleClearMalwareResults = async () => {
     try {
-      const res: any = await invoke("send_target_to_sandbox", { id });
-      setAvNotice(`SANDBOX ISOLATED: ${res?.message || "Target isolated in sandbox jail"}`);
+      await invoke("clear_malware_results");
+      setConfirmClearResults(false);
+      setExpandedResultId(null);
+      setAvNotice("Cleared AV scan history.");
       loadAvData();
     } catch (err: any) {
-      setAvNotice(`Failed to isolate target in sandbox: ${err?.message || String(err)}`);
+      setConfirmClearResults(false);
+      setAvNotice(`Failed to clear scan history: ${err?.message || String(err)}`);
     }
   };
 
@@ -330,6 +341,11 @@ export default function ForensicsPanel() {
 
   const displayedEntropy = summary?.results.filter((r) => (filter === "all" ? true : r.risk === filter)) ?? [];
 
+  const filteredMalwareResults = malwareResults.filter((mr) => {
+    if (resultStatusFilter === "all") return true;
+    return mr.status === resultStatusFilter;
+  });
+
   const filteredSignatures = signatures.filter((sig) => {
     if (sigFilter !== "all" && sig.family !== sigFilter) return false;
     if (sigSearch) {
@@ -371,7 +387,7 @@ export default function ForensicsPanel() {
         {mode === "antivirus" && avStats && (
           <>
             <span className="panel-meta">
-              Engine <strong>{avStats.engine_version}</strong> · <strong>{signatures.length}</strong> sigs
+              8-LAYER AV <strong>{avStats.engine_version}</strong> · <strong>{signatures.length}</strong> sigs
               {avStats.quarantined_files > 0 ? (
                 <>
                   {" · "}
@@ -557,7 +573,7 @@ export default function ForensicsPanel() {
                   borderBottom: "1px solid var(--border)",
                 }}
               >
-                <div style={{ display: "flex", gap: 6 }}>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                   <button
                     type="button"
                     className={`sm-btn sm-btn--compact ${avSubTab === "scans" ? "sm-btn--active" : ""}`}
@@ -574,10 +590,68 @@ export default function ForensicsPanel() {
                     User Apps Safeguard ({whitelistedApps.length})
                   </button>
                 </div>
-                <button type="button" className="sm-btn sm-btn--compact" onClick={loadAvData}>
-                  Refresh
-                </button>
+                <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+                  {avSubTab === "scans" && malwareResults.length > 0 && (
+                    confirmClearResults ? (
+                      <>
+                        <button
+                          type="button"
+                          className="sm-btn sm-btn--compact"
+                          style={{ borderColor: "var(--red)", color: "var(--redl)" }}
+                          onClick={handleClearMalwareResults}
+                        >
+                          Confirm Clear
+                        </button>
+                        <button
+                          type="button"
+                          className="sm-btn sm-btn--compact"
+                          onClick={() => setConfirmClearResults(false)}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="sm-btn sm-btn--compact"
+                        onClick={() => setConfirmClearResults(true)}
+                      >
+                        Clear History
+                      </button>
+                    )
+                  )}
+                  <button type="button" className="sm-btn sm-btn--compact" onClick={loadAvData}>
+                    Refresh
+                  </button>
+                </div>
               </div>
+              {avSubTab === "scans" && malwareResults.length > 0 && (
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 5,
+                    padding: "6px 14px",
+                    background: "var(--bg0)",
+                    borderBottom: "1px solid var(--border-dim)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  {(["all", "infected", "suspicious", "clean"] as const).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      className={`sm-btn sm-btn--compact ${resultStatusFilter === st ? "sm-btn--active" : ""}`}
+                      onClick={() => setResultStatusFilter(st)}
+                    >
+                      {st.toUpperCase()} (
+                      {st === "all"
+                        ? malwareResults.length
+                        : malwareResults.filter((m) => m.status === st).length}
+                      )
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {avSubTab === "whitelist" ? (
                 <div style={{ flex: 1, overflowY: "auto", padding: 12 }}>
@@ -641,15 +715,15 @@ export default function ForensicsPanel() {
                 </div>
               ) : (
                 <div style={{ flex: 1, overflowY: "auto" }}>
-                  {malwareResults.length === 0 ? (
+                  {filteredMalwareResults.length === 0 ? (
                     <div className="empty-state">
-                      <span>NO MALWARE SCANS CONDUCTED YET</span>
+                      <span>{malwareResults.length === 0 ? "NO MALWARE SCANS CONDUCTED YET" : "NO RESULTS MATCH THIS FILTER"}</span>
                       <span style={{ fontSize: 11 }}>
                         Run Quick System AV Scan or enter a file/directory path above to inspect host artifacts.
                       </span>
                     </div>
                   ) : (
-                    malwareResults.map((mr) => {
+                    filteredMalwareResults.map((mr) => {
                       const isExpanded = expandedResultId === mr.id;
                       return (
                         <div
@@ -724,9 +798,13 @@ export default function ForensicsPanel() {
                                 </span>
                               )}
 
-                              {mr.sandbox_jail_id && (
-                                <span style={{ fontSize: 10, color: "var(--purplel)", fontWeight: 700 }}>
-                                  ISOLATED
+                              {mr.risk_score != null && (
+                                <span
+                                  className={`risk-badge risk-badge--${
+                                    mr.risk_score >= 80 ? "high" : mr.risk_score >= 45 ? "medium" : "low"
+                                  }`}
+                                >
+                                  {mr.risk_score}/100
                                 </span>
                               )}
 
@@ -786,14 +864,6 @@ export default function ForensicsPanel() {
                                 <button
                                   type="button"
                                   className="sm-btn sm-btn--compact"
-                                  onClick={() => handleSendToSandbox(mr.id)}
-                                  style={{ borderColor: "var(--purple)", color: "var(--purplel)", fontSize: 10, fontWeight: 700 }}
-                                >
-                                  Isolate in Sandbox
-                                </button>
-                                <button
-                                  type="button"
-                                  className="sm-btn sm-btn--compact"
                                   onClick={() => handleConfirmMalware(mr.id)}
                                   style={{ borderColor: "var(--red)", color: "var(--redl)", fontSize: 10, fontWeight: 700 }}
                                 >
@@ -833,13 +903,91 @@ export default function ForensicsPanel() {
                                   </span>
                                 </div>
                               )}
+                              {mr.format && (
+                                <div className="meta-row">
+                                  <span className="meta-label">FILE FORMAT</span>
+                                  <span className="meta-val">
+                                    {mr.format} · Entropy {mr.entropy?.toFixed(3) ?? "—"} · Risk {mr.risk_score ?? 0}/100
+                                  </span>
+                                </div>
+                              )}
+                              {mr.matched_layers && mr.matched_layers.length > 0 && (
+                                <div className="meta-row">
+                                  <span className="meta-label">LAYERS HIT</span>
+                                  <span className="meta-val" style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                                    {mr.matched_layers.map((layer, lidx) => (
+                                      <span
+                                        key={lidx}
+                                        style={{
+                                          fontSize: 10,
+                                          fontFamily: "var(--mono)",
+                                          padding: "1px 6px",
+                                          borderRadius: 3,
+                                          background: "var(--v2)",
+                                          color: "var(--vl)",
+                                          border: "1px solid var(--vd)",
+                                        }}
+                                      >
+                                        {layer}
+                                      </span>
+                                    ))}
+                                  </span>
+                                </div>
+                              )}
+                              {mr.yara_rules && mr.yara_rules.length > 0 && (
+                                <div className="meta-row">
+                                  <span className="meta-label">YARA RULES</span>
+                                  <code className="meta-code">{mr.yara_rules.join(", ")}</code>
+                                </div>
+                              )}
+                              {mr.deobfuscated_hits && mr.deobfuscated_hits.length > 0 && (
+                                <div className="meta-row">
+                                  <span className="meta-label">DEOBFUSCATED</span>
+                                  <code className="meta-code meta-code--danger">{mr.deobfuscated_hits.join(" | ")}</code>
+                                </div>
+                              )}
+                              {mr.pe_sections && mr.pe_sections.length > 0 && (
+                                <div style={{ marginTop: 4 }}>
+                                  <span style={{ color: "var(--tx2)", fontSize: 10, fontWeight: 700 }}>
+                                    PE SECTIONS ({mr.pe_sections.length}):
+                                  </span>
+                                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap", marginTop: 3 }}>
+                                    {mr.pe_sections.map((sec, sidx) => (
+                                      <span
+                                        key={sidx}
+                                        className="mono"
+                                        style={{
+                                          fontSize: 10,
+                                          padding: "2px 6px",
+                                          borderRadius: 3,
+                                          background: sec.rwx || sec.suspicious_packer_name ? "rgba(220,38,38,.14)" : "var(--bg2)",
+                                          color: sec.rwx || sec.suspicious_packer_name ? "var(--redl)" : "var(--tx1)",
+                                          border: "1px solid var(--border)",
+                                        }}
+                                      >
+                                        {sec.name} · H={sec.entropy.toFixed(2)}
+                                        {sec.rwx ? " · RWX" : ""}
+                                        {sec.suspicious_packer_name ? " · PACKED" : ""}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
                               {mr.sha256 && (
                                 <div className="meta-row">
                                   <span className="meta-label">SHA-256</span>
                                   <code className="meta-code meta-code--muted">{mr.sha256}</code>
                                 </div>
                               )}
-                                {mr.indicators && mr.indicators.length > 0 && (
+                              {(mr.hash_sha1 || mr.hash_md5) && (
+                                <div className="meta-row">
+                                  <span className="meta-label">SHA-1 / MD5</span>
+                                  <code className="meta-code meta-code--muted">
+                                    {mr.hash_sha1 || "—"} / {mr.hash_md5 || "—"}
+                                  </code>
+                                </div>
+                              )}
+                              {mr.indicators && mr.indicators.length > 0 && (
                                 <div style={{ marginTop: 3 }}>
                                   <span style={{ color: "var(--tx2)", fontSize: 10, fontWeight: 700 }}>
                                     MATCHED INDICATORS:
@@ -862,6 +1010,11 @@ export default function ForensicsPanel() {
                                       </span>
                                     ))}
                                   </div>
+                                </div>
+                              )}
+                              {mr.remediation_advice && (
+                                <div className="modal-reason" style={{ marginTop: 4, fontSize: 11 }}>
+                                  {mr.remediation_advice}
                                 </div>
                               )}
 
@@ -893,15 +1046,6 @@ export default function ForensicsPanel() {
                                   style={{ borderColor: "var(--teal)", color: "var(--teall)", fontSize: 10 }}
                                 >
                                   SAFEGUARD USER APP
-                                </button>
-
-                                <button
-                                  type="button"
-                                  className="sm-btn sm-btn--compact"
-                                  onClick={() => handleSendToSandbox(mr.id)}
-                                  style={{ borderColor: "var(--purple)", color: "var(--purplel)", fontSize: 10 }}
-                                >
-                                  ISOLATE IN SANDBOX
                                 </button>
 
                                 <button

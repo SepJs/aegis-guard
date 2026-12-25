@@ -93,8 +93,20 @@ fn handle_event(event: ProcEvent, state: &Arc<AppState>, app: &AppHandle) {
         };
 
         match state.journal.lock() {
-            Ok(j) => match j.insert_incident(incident) {
-                Ok(saved) => { info!(id = %saved.id, rule = %saved.rule, kind = %saved.kind, "incident persisted"); let _ = app.emit("anomaly", &saved); }
+            Ok(j) => match j.insert_incident_if_new(incident, 10 * 60 * 1000) {
+                Ok(Some(saved)) => {
+                    info!(id = %saved.id, rule = %saved.rule, kind = %saved.kind, "incident persisted");
+                    let notify_on = state
+                        .settings
+                        .lock()
+                        .map(|s| s.desktop_notifications_enabled)
+                        .unwrap_or(true);
+                    let key = format!("proc:{}:{}:{}", saved.rule, saved.process, saved.pid);
+                    if state.alert_gate.should_emit(&key, &anomaly.confidence, notify_on) {
+                        let _ = app.emit("anomaly", &saved);
+                    }
+                }
+                Ok(None) => debug!(rule = %anomaly.rule, pid = event.pid, "duplicate proc incident suppressed"),
                 Err(e) => error!("journal insert: {e}"),
             },
             Err(e) => error!("journal lock poisoned: {e}"),

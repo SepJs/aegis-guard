@@ -1,0 +1,49 @@
+title: Aegis-Guard Beta Server Sigma Rule Pack
+id: aegis-sigma-beta-pack-v1
+status: beta
+rules:
+  - id: SIGMA-BETA-001
+    title: Container Escape via Host Namespace or cgroup release_agent
+    level: critical
+    mitre: T1611
+    match: any
+    contains:
+      - "nsenter --target 1"
+      - "notify_on_release"
+      - "release_agent"
+
+  - id: SIGMA-BETA-002
+    title: ESXi Hypervisor VM Termination Command
+    level: critical
+    mitre: T1489
+    match: any
+    contains:
+      - "esxcli vm process kill"
+      - "vim-cmd vmsvc/power.off"
+
+  - id: SIGMA-BETA-003
+    title: Linux Dynamic Linker Preload Rootkit Tampering
+    level: high
+    mitre: T1574.006
+    match: any
+    contains:
+      - "/etc/ld.so.preload"
+
+  - id: SIGMA-BETA-004
+    title: Cloud IMDS Credential Harvesting
+    level: high
+    mitre: T1552.005
+    match: all
+    contains:
+      - "169.254.169.254"
+      - "iam/security-credentials"
+
+  - id: SIGMA-BETA-005
+    title: Log4Shell JNDI Remote Lookup Injection
+    level: critical
+    mitre: T1190
+    match: any
+    contains:
+      - "${jndi:ldap://"
+      - "${jndi:rmi://"
+      - "${jndi:dns://"

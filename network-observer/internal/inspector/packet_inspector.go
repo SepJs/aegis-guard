@@ -140,9 +140,10 @@ type PacketInspector struct {
 	hasPrevBytes bool
 	prevHostTX   uint64
 	prevHostRX   uint64
-	findings     []FlowFinding
-	arpTable     []ArpSample
-	portHistory  map[uint32]map[string]time.Time
+	findings        []FlowFinding
+	arpTable        []ArpSample
+	portHistory     map[uint32]map[string]time.Time
+	findingCooldown map[string]time.Time
 
 	packetsInspected atomic.Uint64
 	flowsAnalyzed    atomic.Uint64
@@ -191,8 +192,9 @@ func New() *PacketInspector {
 			SynFloodThreshold: 25,
 			PortScanThreshold: 60,
 		},
-		findings:    make([]FlowFinding, 0, 128),
-		portHistory: make(map[uint32]map[string]time.Time),
+		findings:        make([]FlowFinding, 0, 128),
+		portHistory:     make(map[uint32]map[string]time.Time),
+		findingCooldown: make(map[string]time.Time),
 	}
 }
 
@@ -349,12 +351,37 @@ func (p *PacketInspector) InspectSnapshot(flows []FlowSample, arp []ArpSample) [
 		}
 	}
 
+	const findingCooldownDuration = 5 * time.Minute
+	var emittedFindings []FlowFinding
+
 	p.mu.Lock()
 	p.snmp = snmp
 	p.arpTable = arp
-	if len(freshFindings) > 0 {
-		p.anomaliesFound.Add(uint64(len(freshFindings)))
-		p.findings = append(freshFindings, p.findings...)
+	if p.findingCooldown == nil {
+		p.findingCooldown = make(map[string]time.Time)
+	}
+	for _, f := range freshFindings {
+		dedupKey := fmt.Sprintf("%s:%s:%d:%s", f.Rule, f.Process, f.PID, f.DstEndpoint)
+		if prev, ok := p.findingCooldown[dedupKey]; ok && now.Sub(prev) < findingCooldownDuration {
+			continue
+		}
+		p.findingCooldown[dedupKey] = now
+		emittedFindings = append(emittedFindings, f)
+	}
+	// Bound cooldown map memory
+	if len(p.findingCooldown) > 1024 {
+		for k, ts := range p.findingCooldown {
+			if now.Sub(ts) >= findingCooldownDuration {
+				delete(p.findingCooldown, k)
+			}
+		}
+		if len(p.findingCooldown) > 1024 {
+			p.findingCooldown = make(map[string]time.Time)
+		}
+	}
+	if len(emittedFindings) > 0 {
+		p.anomaliesFound.Add(uint64(len(emittedFindings)))
+		p.findings = append(emittedFindings, p.findings...)
 		if len(p.findings) > 128 {
 			p.findings = p.findings[:128]
 		}
@@ -362,7 +389,7 @@ func (p *PacketInspector) InspectSnapshot(flows []FlowSample, arp []ArpSample) [
 	p.mu.Unlock()
 	p.lastScanTs.Store(nowMs)
 
-	return freshFindings
+	return emittedFindings
 }
 
 func (p *PacketInspector) inspectFlowWorker(f FlowSample, cfg InspectorConfig, nowMs int64) *FlowFinding {

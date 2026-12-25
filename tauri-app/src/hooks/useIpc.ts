@@ -139,23 +139,26 @@ export function useIpc() {
           dispatch({ type: "PUSH_TELEMETRY", payload: ev.payload });
         }),
 
-        // Real-time threat anomaly alerts persisted in journal
+        // Real-time threat anomaly alerts persisted in journal (store tracks openCount; 10s interval reconciles)
         listen<ThreatIncident>("anomaly", (ev) => {
           if (cancelled || !ev.payload) return;
           dispatch({ type: "PUSH_INCIDENT", payload: ev.payload });
-          invoke<number>("count_open")
-            .then((count) => {
-              if (!cancelled && typeof count === "number") {
-                dispatch({ type: "SET_OPEN_COUNT", payload: count });
-              }
-            })
-            .catch(() => {});
         }),
 
         // Incident dismissed/resolved updates
         listen<{ id: string }>("incident-resolved", (ev) => {
           if (cancelled || !ev.payload?.id) return;
           dispatch({ type: "RESOLVE_INCIDENT", payload: ev.payload.id });
+        }),
+
+        listen("incidents-resolved-all", () => {
+          if (cancelled) return;
+          dispatch({ type: "RESOLVE_ALL_INCIDENTS" });
+        }),
+
+        listen("incidents-cleared", () => {
+          if (cancelled) return;
+          dispatch({ type: "CLEAR_INCIDENTS" });
         }),
 
         // Real-time cryptographic audit chain entries

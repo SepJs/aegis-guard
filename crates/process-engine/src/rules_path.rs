@@ -38,9 +38,16 @@ const BENIGN_DESKTOP_DAEMONS: &[&str] = &[
     "flatpak-dbus-proxy", "flatpak-portal", "snapd", "packagekitd", "fwupd", "upowerd", "udisksd",
     "networkmanager", "wpa_supplicant", "avahi-daemon", "cupsd", "bluetoothd", "thermald",
     "dockerd", "containerd", "containerd-shim", "containerd-shim-runc-v2", "podman", "conmon",
-    "sshd", "cron", "crond", "nix-daemon", "ollama",
+    "sshd", "cron", "crond", "chronyd", "ntpd", "rsyslogd", "nix-daemon", "ollama",
     "code", "codium", "cursor", "electron", "spotify", "discord", "slack", "telegram-desktop",
     "vlc", "gimp", "blender", "obs", "nautilus", "dolphin", "thunar", "konsole", "alacritty", "kitty", "tmux", "screen",
+    "svchost", "explorer", "services", "lsass", "csrss", "wininit", "winlogon", "dwm",
+    "smss", "spoolsv", "searchhost", "searchindexer", "taskhostw", "msmpeng", "smartscreen",
+    "onedrive", "conhost", "windowsterminal", "wt", "fontdrvhost",
+    "launchd", "kernel_task", "windowserver", "finder", "dock", "mds", "mds_stores",
+    "mdworker", "cfprefsd", "loginwindow", "spotlight", "controlcenter", "notificationcenter",
+    "trustd", "coreaudiod", "coreservicesd", "configd", "fseventsd", "airportd",
+    "diskarbitrationd", "distnoted", "syslogd", "notifyd", "kextd", "opendirectoryd",
 ];
 
 fn is_exempt_proc(proc: &ProcInfo) -> bool {

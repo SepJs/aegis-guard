@@ -250,6 +250,7 @@ pub fn run() {
                 threats_blocked: Mutex::new(0),
                 last_pruned_ts: Mutex::new(None),
                 packets_inspected: Mutex::new(0),
+                alert_gate: state::AlertGate::new(),
             });
             app.manage(state.clone());
 
@@ -372,15 +373,29 @@ pub fn run() {
             });
 
             let app_u = app.handle().clone();
+            let st_u = state.clone();
             tauri::async_runtime::spawn(async move {
+                let mut last_notified_version: Option<String> = None;
                 tokio::time::sleep(std::time::Duration::from_secs(12)).await;
                 loop {
-                    if let Ok(i) = updater::check_update().await {
-                        if i.update_available {
-                            let _ = app_u.emit("update-available", &i);
+                    let auto_on = st_u
+                        .settings
+                        .lock()
+                        .map(|s| s.auto_update_enabled)
+                        .unwrap_or(true);
+                    if auto_on {
+                        if let Ok(mut i) = updater::check_update_with_options(false).await {
+                            i.auto_update_enabled = true;
+                            if i.update_available
+                                && i.source != "offline"
+                                && last_notified_version.as_deref() != Some(i.latest_version.as_str())
+                            {
+                                last_notified_version = Some(i.latest_version.clone());
+                                let _ = app_u.emit("update-available", &i);
+                            }
                         }
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(86400)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
                 }
             });
 
@@ -390,6 +405,8 @@ pub fn run() {
             commands::list_incidents,
             commands::list_debug_log,
             commands::resolve_incident,
+            commands::resolve_all_incidents,
+            commands::clear_incidents,
             commands::count_open,
             commands::export_markdown,
             commands::export_json,
@@ -427,7 +444,6 @@ pub fn run() {
             commands::get_system_settings,
             commands::update_system_settings,
             commands::get_runtime_info,
-            commands::isolate_to_sandbox,
             commands::simulate_network_attack,
             commands::block_ip_address,
             commands::unblock_ip_address,
@@ -442,12 +458,15 @@ pub fn run() {
             commands::list_telemetry,
             commands::evaluate_command,
             commands::simulate_movement_scenario,
-            commands::list_sandbox_reports,
-            commands::launch_sandbox_jail,
-            commands::terminate_sandbox_jail,
-            commands::send_target_to_sandbox,
+            commands::list_connected_devices,
+            commands::list_usb_peripherals,
+            commands::list_device_scan_history,
+            commands::scan_connected_device,
+            commands::scan_all_removable_devices,
+            commands::eject_or_unmount_device,
             commands::list_virus_signatures,
             commands::list_malware_results,
+            commands::clear_malware_results,
             commands::get_av_stats,
             commands::scan_malware_target,
             commands::scan_directory_malware,

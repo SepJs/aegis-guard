@@ -89,10 +89,20 @@ export default function NetworkObserverPanel() {
       }
     });
 
+    const lastAtkNotice = new Map<string, number>();
     const unsubAtk = listen<NetworkAttackEvent>("net-attack", (ev) => {
       if (ev.payload) {
-        setAttacks((prev) => [ev.payload, ...prev].slice(0, 200));
-        setStatusMsg(`SOCKET/ARP ANOMALY DETECTED: ${ev.payload.attack_type} (${ev.payload.source_ip})`);
+        setAttacks((prev) => {
+          if (prev.some((p) => p.id === ev.payload.id)) return prev;
+          return [ev.payload, ...prev].slice(0, 200);
+        });
+        const key = `${ev.payload.attack_type}:${ev.payload.source_ip}`;
+        const now = Date.now();
+        const prevTs = lastAtkNotice.get(key) ?? 0;
+        if (now - prevTs >= 15000) {
+          lastAtkNotice.set(key, now);
+          setStatusMsg(`SOCKET/ARP ANOMALY DETECTED: ${ev.payload.attack_type} (${ev.payload.source_ip})`);
+        }
       }
     });
 

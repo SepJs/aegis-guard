@@ -97,6 +97,36 @@ pub fn resolve_incident(
 }
 
 #[tauri::command]
+pub fn resolve_all_incidents(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Res<usize> {
+    let count = state
+        .journal
+        .lock()
+        .map_err(je)?
+        .resolve_all_incidents()
+        .map_err(je)?;
+    let _ = app.emit("incidents-resolved-all", &serde_json::json!({ "count": count }));
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn clear_incidents(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Res<usize> {
+    let count = state
+        .journal
+        .lock()
+        .map_err(je)?
+        .clear_incidents()
+        .map_err(je)?;
+    let _ = app.emit("incidents-cleared", &serde_json::json!({ "count": count }));
+    Ok(count)
+}
+
+#[tauri::command]
 pub fn count_open(state: State<'_, Arc<AppState>>) -> Res<u32> {
     state.journal.lock().map_err(je)?.count_open().map_err(je)
 }
@@ -163,8 +193,20 @@ pub async fn scan_entropy(
 // ── Updater commands ──────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn check_update() -> Res<UpdateInfo> {
-    updater::check_update().await.map_err(je)
+pub async fn check_update(
+    force: Option<bool>,
+    state: State<'_, Arc<AppState>>,
+) -> Res<UpdateInfo> {
+    let mut info = updater::check_update_with_options(force.unwrap_or(false))
+        .await
+        .map_err(je)?;
+    let auto_on = state
+        .settings
+        .lock()
+        .map(|s| s.auto_update_enabled)
+        .unwrap_or(true);
+    info.auto_update_enabled = auto_on;
+    Ok(info)
 }
 
 #[tauri::command]
@@ -3085,7 +3127,7 @@ pub fn simulate_movement_scenario(
     }))
 }
 
-// ── Sandbox Analysis (Non-Panicking Read-Only + Jail Isolation) ───────────────
+// ── Connected Devices & Removable Media Scanner ──────────────────────────────
 
 fn sandbox_root(state: &AppState) -> std::path::PathBuf {
     let p = state.data_dir.join("sandbox");
@@ -3093,195 +3135,623 @@ fn sandbox_root(state: &AppState) -> std::path::PathBuf {
     p
 }
 
-#[tauri::command]
-pub async fn isolate_to_sandbox(
-    id: String,
-    sample_name: String,
-    state: State<'_, Arc<AppState>>,
-) -> Res<serde_json::Value> {
-    let jail_id = if id.starts_with("jail-") {
-        id
-    } else {
-        format!("jail-{}", id)
-    };
-    let jail_path = sandbox_root(&state).join(&jail_id);
-    std::fs::create_dir_all(&jail_path).map_err(je)?;
-    let manifest = serde_json::json!({
-        "jail_id": jail_id,
-        "sample_name": sample_name,
-        "created_at": chrono::Utc::now().to_rfc3339(),
-        "status": "isolated",
-        "isolation_type": if cfg!(windows) { "Windows-Restricted-Container" } else { "ReadOnly-Static-Inspection-Jail" },
-        "network_confinement": "AIR-GAPPED (Loopback Sinkhole)"
-    });
-    let _ = std::fs::write(
-        jail_path.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
-    );
-    Ok(manifest)
+fn device_scans_file(state: &AppState) -> std::path::PathBuf {
+    state.data_dir.join("device_scans.json")
 }
 
-#[tauri::command]
-pub fn list_sandbox_reports(state: State<'_, Arc<AppState>>) -> Res<Vec<serde_json::Value>> {
-    let root = sandbox_root(&state);
-    let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&root) {
-        for e in entries.flatten() {
-            let rpath = e.path().join("report.json");
-            if let Ok(raw) = std::fs::read_to_string(&rpath) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    out.push(v);
+fn is_protected_mount(mp: &str) -> bool {
+    let m = mp.trim().replace('\\', "/");
+    matches!(
+        m.as_str(),
+        "/" | "/boot" | "/boot/efi" | "/home" | "/usr" | "/var" | "/etc" | "/opt" | "/sys" | "/proc" | "/dev" | "/run"
+    ) || (m.len() <= 3 && m.to_lowercase().starts_with("c:"))
+}
+
+fn classify_bus(tran: &str, name: &str, fstype: &str) -> &'static str {
+    let t = tran.to_lowercase();
+    let n = name.to_lowercase();
+    let fs = fstype.to_lowercase();
+    if t.contains("usb") {
+        "USB"
+    } else if t.contains("nvme") || n.starts_with("nvme") {
+        "NVMe"
+    } else if t.contains("mmc") || n.starts_with("mmcblk") {
+        "SD/MMC"
+    } else if t.contains("thunderbolt") {
+        "Thunderbolt"
+    } else if t.contains("sata") || t.contains("ata") {
+        "SATA"
+    } else if fs.contains("cifs") || fs.contains("nfs") || fs.contains("smb") {
+        "Network"
+    } else {
+        "Unknown"
+    }
+}
+
+fn read_device_history_internal(state: &AppState) -> Vec<serde_json::Value> {
+    let path = device_scans_file(state);
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(v) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            return v;
+        }
+    }
+    Vec::new()
+}
+
+fn discover_devices_internal(state: &AppState) -> Vec<serde_json::Value> {
+    let history = read_device_history_internal(state);
+    let mut devices = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut mount_flags: HashMap<String, (bool, bool, bool)> = HashMap::new();
+        if let Ok(raw_mounts) = std::fs::read_to_string("/proc/mounts") {
+            for line in raw_mounts.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 4 {
+                    let mp = parts[1].replace("\\040", " ");
+                    let opts: Vec<&str> = parts[3].split(',').collect();
+                    let ro = opts.iter().any(|o| *o == "ro");
+                    let noexec = opts.iter().any(|o| *o == "noexec");
+                    let nosuid = opts.iter().any(|o| *o == "nosuid");
+                    mount_flags.insert(mp, (ro, noexec, nosuid));
+                }
+            }
+        }
+
+        if let Ok(out) = std::process::Command::new("lsblk")
+            .args([
+                "-J",
+                "-o",
+                "NAME,LABEL,FSTYPE,SIZE,RM,HOTPLUG,TRAN,VENDOR,MODEL,SERIAL,MOUNTPOINT,RO",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if let Some(arr) = val.get("blockdevices").and_then(|v| v.as_array()) {
+                        let mut stack: Vec<(&serde_json::Value, String, bool, bool, String, String, String)> =
+                            Vec::new();
+                        for dev in arr {
+                            let tran = dev.get("tran").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let rm = dev.get("rm").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let hp = dev.get("hotplug").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let vendor = dev.get("vendor").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                            let model = dev.get("model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                            let serial = dev.get("serial").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                            stack.push((dev, tran, rm, hp, vendor, model, serial));
+                        }
+                        while let Some((node, p_tran, p_rm, p_hp, p_vendor, p_model, p_serial)) =
+                            stack.pop()
+                        {
+                            let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let tran = node
+                                .get("tran")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| p_tran.clone());
+                            let rm = node.get("rm").and_then(|v| v.as_bool()).unwrap_or(p_rm) || p_rm;
+                            let hp = node.get("hotplug").and_then(|v| v.as_bool()).unwrap_or(p_hp) || p_hp;
+                            let vendor = node
+                                .get("vendor")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| p_vendor.clone());
+                            let model = node
+                                .get("model")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| p_model.clone());
+                            let serial = node
+                                .get("serial")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| p_serial.clone());
+
+                            if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                                if !children.is_empty() {
+                                    for ch in children {
+                                        stack.push((
+                                            ch,
+                                            tran.clone(),
+                                            rm,
+                                            hp,
+                                            vendor.clone(),
+                                            model.clone(),
+                                            serial.clone(),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            }
+                            if name.starts_with("loop") || name.starts_with("ram") {
+                                continue;
+                            }
+                            let mp = node
+                                .get("mountpoint")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            let fstype = node
+                                .get("fstype")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let size = node
+                                .get("size")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let label = node
+                                .get("label")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| {
+                                    if !model.is_empty() {
+                                        model.clone()
+                                    } else {
+                                        name.clone()
+                                    }
+                                });
+                            let bus = classify_bus(&tran, &name, &fstype);
+                            let (ro_flag, noexec, nosuid) = mp
+                                .as_ref()
+                                .and_then(|m| mount_flags.get(m).copied())
+                                .unwrap_or((
+                                    node.get("ro").and_then(|v| v.as_bool()).unwrap_or(false),
+                                    false,
+                                    false,
+                                ));
+                            let is_sys = mp.as_deref().map(is_protected_mount).unwrap_or(false);
+                            let is_rem = rm || hp || bus == "USB" || bus == "SD/MMC" || bus == "Thunderbolt";
+                            let mut risk_score = 0u32;
+                            let mut reasons: Vec<&str> = Vec::new();
+                            if is_rem {
+                                risk_score += 30;
+                                reasons.push("Removable/external hardware interface");
+                            }
+                            if is_rem && !ro_flag && !noexec && mp.is_some() {
+                                risk_score += 30;
+                                reasons.push("Mounted executable & writable (missing noexec)");
+                            }
+                            if is_rem && !nosuid && mp.is_some() {
+                                risk_score += 10;
+                                reasons.push("Missing nosuid mount hardening");
+                            }
+                            let risk_level = if risk_score >= 55 {
+                                "HIGH"
+                            } else if risk_score >= 25 {
+                                "MEDIUM"
+                            } else {
+                                "LOW"
+                            };
+                            let dev_id = format!("dev-{}", name);
+                            let last = history.iter().find(|h| {
+                                h.get("device_id").and_then(|v| v.as_str()) == Some(dev_id.as_str())
+                                    || (mp.is_some()
+                                        && h.get("mount_point").and_then(|v| v.as_str())
+                                            == mp.as_deref())
+                            });
+
+                            devices.push(serde_json::json!({
+                                "id": dev_id,
+                                "name": name,
+                                "label": label,
+                                "device_path": format!("/dev/{}", name),
+                                "mount_point": mp,
+                                "bus": bus,
+                                "vendor": vendor,
+                                "model": model,
+                                "serial": serial,
+                                "fstype": fstype,
+                                "size": size,
+                                "removable": rm,
+                                "hotplug": hp,
+                                "readonly": ro_flag,
+                                "noexec": noexec,
+                                "nosuid": nosuid,
+                                "is_system_mount": is_sys,
+                                "risk_level": risk_level,
+                                "risk_reasons": reasons,
+                                "last_scan_ts": last.and_then(|h| h.get("ts")).cloned().unwrap_or(serde_json::Value::Null),
+                                "last_scan_status": last.and_then(|h| h.get("status").and_then(|v| v.as_str())).unwrap_or("unscanned"),
+                                "last_infected_count": last.and_then(|h| h.get("infected_count").and_then(|v| v.as_u64())).unwrap_or(0),
+                                "last_suspicious_count": last.and_then(|h| h.get("suspicious_count").and_then(|v| v.as_u64())).unwrap_or(0),
+                                "last_files_scanned": last.and_then(|h| h.get("files_scanned").and_then(|v| v.as_u64())).unwrap_or(0),
+                            }));
+                        }
+                    }
                 }
             }
         }
     }
-    Ok(out)
-}
 
-#[tauri::command]
-pub async fn launch_sandbox_jail(
-    file_path: Option<String>,
-    sample_name: Option<String>,
-    content: Option<serde_json::Value>,
-    family: Option<String>,
-    isolation_type: Option<String>,
-    network_confinement: Option<String>,
-    state: State<'_, Arc<AppState>>,
-    app: AppHandle,
-) -> Res<serde_json::Value> {
-    let target = file_path
-        .or(sample_name)
-        .unwrap_or_else(|| "sample_target.bin".into());
-    let jail_id = format!("jail-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-    let jail_path = sandbox_root(&state).join(&jail_id);
-    std::fs::create_dir_all(&jail_path).map_err(je)?;
-
-    let bytes = if let Some(val) = content {
-        extract_bytes(&val)
-    } else if std::path::Path::new(&target).is_file() {
-        read_bounded_file(std::path::Path::new(&target), 16 * 1024 * 1024).unwrap_or_default()
-    } else {
-        target.as_bytes().to_vec()
-    };
-
-    let sha = sha256_hex(&bytes);
-    let ent = shannon_entropy(&bytes);
-    let text_lower = String::from_utf8_lossy(&bytes).to_lowercase();
-    let matched: Vec<String> = builtin_signatures()
-        .into_iter()
-        .filter(|s| text_lower.contains(&s.pattern.to_lowercase()))
-        .map(|s| format!("{} ({})", s.id, s.name))
-        .collect();
-
-    let risk_rating: u32 = if !matched.is_empty() {
-        85
-    } else if ent > 7.3 {
-        65
-    } else {
-        15
-    };
-    let threat_level = if risk_rating >= 80 {
-        "HIGH"
-    } else if risk_rating >= 50 {
-        "MEDIUM"
-    } else {
-        "LOW"
-    };
-    let now = chrono::Utc::now().to_rfc3339();
-    let iso = isolation_type.unwrap_or_else(|| {
-        if cfg!(windows) {
-            "Windows-Restricted-Container".into()
-        } else {
-            "ReadOnly-Static-Namespace".into()
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/Volumes") {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let mp = e.path().to_string_lossy().into_owned();
+                let is_sys = name == "Macintosh HD";
+                devices.push(serde_json::json!({
+                    "id": format!("vol-{}", name.replace(' ', "_")),
+                    "name": name,
+                    "label": name,
+                    "device_path": mp,
+                    "mount_point": mp,
+                    "bus": if is_sys { "NVMe" } else { "External" },
+                    "vendor": "Apple/External",
+                    "model": name,
+                    "serial": "",
+                    "fstype": "apfs/exfat",
+                    "size": "",
+                    "removable": !is_sys,
+                    "hotplug": !is_sys,
+                    "readonly": false,
+                    "noexec": false,
+                    "nosuid": false,
+                    "is_system_mount": is_sys,
+                    "risk_level": if is_sys { "LOW" } else { "MEDIUM" },
+                    "risk_reasons": if is_sys { Vec::<&str>::new() } else { vec!["External mounted volume"] },
+                    "last_scan_status": "unscanned",
+                }));
+            }
         }
-    });
-    let net = network_confinement.unwrap_or_else(|| "AIR-GAPPED (No Network)".into());
-
-    let report = serde_json::json!({
-        "jail_id": jail_id,
-        "sample_name": target,
-        "family": family.unwrap_or_else(|| if matched.is_empty() { "Unclassified".into() } else { "SignatureMatch".into() }),
-        "status": "analyzed",
-        "isolation_type": iso,
-        "network_confinement": net,
-        "sha": sha,
-        "sha256": sha,
-        "created_at": now,
-        "runtime_ms": 42,
-        "blueprint": {
-            "dynamic_risk_rating": risk_rating,
-            "threat_level": threat_level,
-            "threat_summary": format!("Read-only sandbox inspected {} bytes (entropy {:.3}/8.0). Matched {} signatures.", bytes.len(), ent, matched.len()),
-            "killchain_phase": if matched.is_empty() { "Static Inspection Clean" } else { "Execution / Payload Match" },
-            "evasion_mechanisms": if ent > 7.3 { vec!["High-Entropy Packed Section"] } else { Vec::<&str>::new() },
-            "unpacking_detected": ent > 7.4,
-            "remediation_command": format!("aegis-guard quarantine --id {}", jail_id),
-        },
-        "extracted_iocs": {
-            "ips": Vec::<String>::new(),
-            "domains": Vec::<String>::new(),
-            "dropped_files": Vec::<String>::new(),
-            "mutex_or_pipes": Vec::<String>::new(),
-        },
-        "mitre_techniques_observed": if matched.is_empty() { Vec::<&str>::new() } else { vec!["T1059"] },
-        "observed_behaviors": [{
-            "timestamp": now,
-            "category": "Static File Inspection",
-            "description": format!("SHA256={} • Entropy={:.3} • Size={} B", &sha[..16], ent, bytes.len()),
-            "severity": threat_level.to_lowercase(),
-            "risk": threat_level.to_lowercase(),
-        }],
-    });
-
-    let _ = std::fs::write(
-        jail_path.join("report.json"),
-        serde_json::to_string_pretty(&report).unwrap_or_default(),
-    );
-    let reports = list_sandbox_reports(state).unwrap_or_default();
-    let _ = app.emit("sandbox-update", &serde_json::json!({ "reports": reports }));
-    Ok(report)
-}
-
-#[tauri::command]
-pub fn terminate_sandbox_jail(
-    jail_id: String,
-    state: State<'_, Arc<AppState>>,
-    app: AppHandle,
-) -> Res<bool> {
-    let jail_path = sandbox_root(&state).join(&jail_id);
-    if jail_path.exists() {
-        let _ = std::fs::remove_dir_all(jail_path);
     }
-    let reports = list_sandbox_reports(state).unwrap_or_default();
-    let _ = app.emit("sandbox-update", &serde_json::json!({ "reports": reports }));
-    Ok(true)
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-Volume | Where-Object {$_.DriveLetter} | Select-Object DriveLetter,FileSystemLabel,FileSystemType,DriveType,Size | ConvertTo-Json -Compress",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    let list = if let Some(a) = val.as_array() {
+                        a.clone()
+                    } else if val.is_object() {
+                        vec![val]
+                    } else {
+                        Vec::new()
+                    };
+                    for v in list {
+                        let letter = v.get("DriveLetter").and_then(|x| x.as_str()).unwrap_or("");
+                        if letter.is_empty() {
+                            continue;
+                        }
+                        let mp = format!("{}:\\", letter);
+                        let dt = v.get("DriveType").and_then(|x| x.as_str()).unwrap_or("");
+                        let rem = dt.eq_ignore_ascii_case("Removable");
+                        let is_sys = letter.eq_ignore_ascii_case("C");
+                        let label = v
+                            .get("FileSystemLabel")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&mp);
+                        devices.push(serde_json::json!({
+                            "id": format!("win-{}", letter.to_lowercase()),
+                            "name": mp,
+                            "label": label,
+                            "device_path": mp,
+                            "mount_point": mp,
+                            "bus": if rem { "USB" } else { "SATA" },
+                            "vendor": "",
+                            "model": dt,
+                            "serial": "",
+                            "fstype": v.get("FileSystemType").and_then(|x| x.as_str()).unwrap_or(""),
+                            "size": "",
+                            "removable": rem,
+                            "hotplug": rem,
+                            "readonly": false,
+                            "noexec": false,
+                            "nosuid": false,
+                            "is_system_mount": is_sys,
+                            "risk_level": if rem { "HIGH" } else { "LOW" },
+                            "risk_reasons": if rem { vec!["Removable Windows volume"] } else { Vec::<&str>::new() },
+                            "last_scan_status": "unscanned",
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    devices
 }
 
 #[tauri::command]
-pub async fn send_target_to_sandbox(
-    id: String,
-    sample_name: Option<String>,
+pub fn list_connected_devices(state: State<'_, Arc<AppState>>) -> Res<Vec<serde_json::Value>> {
+    Ok(discover_devices_internal(&state))
+}
+
+#[tauri::command]
+pub fn list_usb_peripherals() -> Res<Vec<serde_json::Value>> {
+    let mut out_list = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("lsusb").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for (idx, line) in text.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let low = trimmed.to_lowercase();
+                    let hid_risk = low.contains("rubber ducky")
+                        || low.contains("teensy")
+                        || low.contains("flipper")
+                        || low.contains("digispark")
+                        || low.contains("malduino")
+                        || low.contains("mass storage")
+                        || low.contains("flash");
+                    out_list.push(serde_json::json!({
+                        "id": format!("usb-{}", idx),
+                        "bus": "—",
+                        "device": "—",
+                        "vendor_product": trimmed.split_whitespace().nth(5).unwrap_or("—"),
+                        "description": trimmed,
+                        "hid_risk": hid_risk,
+                    }));
+                }
+            }
+        }
+    }
+    Ok(out_list)
+}
+
+#[tauri::command]
+pub fn list_device_scan_history(state: State<'_, Arc<AppState>>) -> Res<Vec<serde_json::Value>> {
+    Ok(read_device_history_internal(&state))
+}
+
+fn scan_device_path_internal(
+    device_id: &str,
+    device_label: &str,
+    mount_point: &str,
+    state: &Arc<AppState>,
+    app: &AppHandle,
+) -> Res<serde_json::Value> {
+    let root = std::path::Path::new(mount_point);
+    if !root.exists() {
+        return Err(format!("Device path does not exist or is not mounted: {}", mount_point));
+    }
+    let started = Instant::now();
+    let max_files = 250usize;
+    let max_depth = 4usize;
+    let mut files_scanned = 0usize;
+    let mut skipped_count = 0usize;
+    let mut findings: Vec<MalwareScanResult> = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if files_scanned >= max_files {
+            break;
+        }
+        if dir.is_file() {
+            if let Some(bytes) = read_bounded_file(&dir, 8 * 1024 * 1024) {
+                let pstr = dir.to_string_lossy().into_owned();
+                let res = scan_bytes_internal(&pstr, &bytes, false);
+                files_scanned += 1;
+                if res.status != "clean" {
+                    findings.push(res);
+                }
+            } else {
+                skipped_count += 1;
+            }
+            continue;
+        }
+        if depth > max_depth {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            skipped_count += 1;
+            continue;
+        };
+        for entry in entries.flatten() {
+            if files_scanned >= max_files {
+                break;
+            }
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    "proc" | "sys" | "dev" | "run" | "node_modules" | ".git" | "target" | "lost+found"
+                ) {
+                    continue;
+                }
+                stack.push((p, depth + 1));
+            } else if p.is_file() {
+                if let Some(bytes) = read_bounded_file(&p, 8 * 1024 * 1024) {
+                    let pstr = p.to_string_lossy().into_owned();
+                    let res = scan_bytes_internal(&pstr, &bytes, false);
+                    files_scanned += 1;
+                    if res.status != "clean" {
+                        findings.push(res);
+                    }
+                    if files_scanned % 10 == 0 {
+                        let _ = app.emit(
+                            "device-scan-progress",
+                            &serde_json::json!({
+                                "device_id": device_id,
+                                "device_label": device_label,
+                                "files_scanned": files_scanned,
+                                "infected_count": findings.iter().filter(|f| f.is_infected).count(),
+                                "suspicious_count": findings.iter().filter(|f| f.status == "suspicious").count(),
+                                "current_file": name,
+                            }),
+                        );
+                    }
+                } else {
+                    skipped_count += 1;
+                }
+            }
+        }
+    }
+
+    if !findings.is_empty() {
+        if let Ok(mut store) = state.malware_results.lock() {
+            for f in findings.iter().rev() {
+                store.insert(0, f.clone());
+            }
+            store.truncate(300);
+        }
+    }
+
+    let infected_count = findings.iter().filter(|f| f.is_infected).count();
+    let suspicious_count = findings.iter().filter(|f| f.status == "suspicious").count();
+    let clean_count = files_scanned.saturating_sub(findings.len());
+    let status = if infected_count > 0 {
+        "infected"
+    } else if suspicious_count > 0 {
+        "suspicious"
+    } else {
+        "clean"
+    };
+
+    let summary = serde_json::json!({
+        "id": format!("dscan-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+        "device_id": device_id,
+        "device_label": device_label,
+        "mount_point": mount_point,
+        "ts": chrono::Utc::now().timestamp_millis(),
+        "duration_ms": started.elapsed().as_millis().max(1) as u64,
+        "files_scanned": files_scanned,
+        "skipped_count": skipped_count,
+        "infected_count": infected_count,
+        "suspicious_count": suspicious_count,
+        "clean_count": clean_count,
+        "status": status,
+        "findings": findings,
+    });
+
+    let mut history = read_device_history_internal(state);
+    history.insert(0, summary.clone());
+    history.truncate(100);
+    if let Ok(json_str) = serde_json::to_string_pretty(&history) {
+        let _ = std::fs::write(device_scans_file(state), json_str);
+    }
+    let _ = app.emit("devices-updated", &serde_json::json!({ "device_id": device_id }));
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn scan_connected_device(
+    device_id: Option<String>,
+    device_label: Option<String>,
+    mount_point: Option<String>,
+    path: Option<String>,
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
 ) -> Res<serde_json::Value> {
-    let found_path = {
-        let res = state.malware_results.lock().map_err(je)?;
-        res.iter()
-            .find(|r| r.id == id || r.target_path == id)
-            .map(|r| r.target_path.clone())
-    };
-    let target = sample_name.or(found_path).unwrap_or_else(|| id.clone());
-    launch_sandbox_jail(
-        Some(target),
-        None,
-        None,
-        None,
-        None,
-        None,
-        state,
-        app,
-    )
-    .await
+    let mp = mount_point
+        .or(path)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if mp.is_empty() {
+        return Err("No device mount point or path provided.".into());
+    }
+    let did = device_id.unwrap_or_else(|| format!("custom-{}", mp.replace('/', "_")));
+    let dlabel = device_label.unwrap_or_else(|| mp.clone());
+    scan_device_path_internal(&did, &dlabel, &mp, &state, &app)
+}
+
+#[tauri::command]
+pub async fn scan_all_removable_devices(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Res<serde_json::Value> {
+    let devs = discover_devices_internal(&state);
+    let mut summaries = Vec::new();
+    let mut total_files = 0u64;
+    let mut total_infected = 0u64;
+    let mut total_suspicious = 0u64;
+
+    for dev in devs {
+        let rem = dev.get("removable").and_then(|v| v.as_bool()).unwrap_or(false);
+        let bus = dev.get("bus").and_then(|v| v.as_str()).unwrap_or("");
+        let mp = dev.get("mount_point").and_then(|v| v.as_str()).unwrap_or("");
+        if mp.is_empty() || (!rem && bus != "USB" && bus != "SD/MMC" && bus != "Thunderbolt") {
+            continue;
+        }
+        let did = dev.get("id").and_then(|v| v.as_str()).unwrap_or("dev");
+        let label = dev.get("label").and_then(|v| v.as_str()).unwrap_or(mp);
+        if let Ok(s) = scan_device_path_internal(did, label, mp, &state, &app) {
+            total_files += s.get("files_scanned").and_then(|v| v.as_u64()).unwrap_or(0);
+            total_infected += s.get("infected_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            total_suspicious += s.get("suspicious_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            summaries.push(s);
+        }
+    }
+
+    Ok(serde_json::json!({
+        "devices_scanned": summaries.len(),
+        "total_files": total_files,
+        "total_infected": total_infected,
+        "total_suspicious": total_suspicious,
+        "summaries": summaries,
+    }))
+}
+
+#[tauri::command]
+pub async fn eject_or_unmount_device(
+    mount_point: String,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Res<serde_json::Value> {
+    let mp = mount_point.trim().to_string();
+    if mp.is_empty() || is_protected_mount(&mp) {
+        return Err("Refusing to unmount a protected system filesystem.".into());
+    }
+    let devs = discover_devices_internal(&state);
+    let found = devs.iter().find(|d| {
+        d.get("mount_point").and_then(|v| v.as_str()) == Some(mp.as_str())
+    });
+    let is_rem = found
+        .map(|d| {
+            d.get("removable").and_then(|v| v.as_bool()).unwrap_or(false)
+                || matches!(
+                    d.get("bus").and_then(|v| v.as_str()),
+                    Some("USB") | Some("SD/MMC")
+                )
+        })
+        .unwrap_or(false);
+    if !is_rem {
+        return Err("Only removable/USB drives can be safely ejected.".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("umount")
+            .arg(&mp)
+            .output()
+            .map_err(je)?;
+        if out.status.success() {
+            let _ = app.emit("devices-updated", &serde_json::json!({ "ejected": mp }));
+            return Ok(serde_json::json!({
+                "success": true,
+                "message": format!("Safely unmounted {}", mp)
+            }));
+        }
+        return Err(format!(
+            "Unmount failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        Err("Safe eject is currently implemented for Linux mounts.".into())
+    }
 }
 
 // ── Antivirus & Malware Scanning ──────────────────────────────────────────────
@@ -3469,6 +3939,24 @@ fn scan_bytes_internal(
     .filter(|api| content_lower.contains(api))
     .collect();
 
+    let rtlo_spoof = target_path.contains('\u{202e}') || target_path.contains('\u{202d}');
+    let is_autorun = target_lower.ends_with("autorun.inf")
+        && (content_lower.contains("open=") || content_lower.contains("shellexecute="));
+    let is_bad_lnk = target_lower.ends_with(".lnk")
+        && (content_lower.contains("powershell")
+            || content_lower.contains("cmd.exe")
+            || content_lower.contains("mshta")
+            || content_lower.contains("wscript"));
+    let is_bad_pdf = data.starts_with(b"%PDF")
+        && content_lower.contains("/openaction")
+        && (content_lower.contains("/javascript") || content_lower.contains("/js"));
+    let header_ext_mismatch = is_exec
+        && [
+            ".jpg", ".jpeg", ".png", ".gif", ".pdf", ".txt", ".mp3", ".mp4", ".doc", ".docx",
+        ]
+        .iter()
+        .any(|ext| target_lower.ends_with(ext));
+
     let (status, is_infected, threat_name, family, rule_matched, method, confidence, indicators) =
         if let Some(sig) = matched {
             (
@@ -3481,16 +3969,49 @@ fn scan_bytes_internal(
                 "HIGH".to_string(),
                 vec![format!("Matched signature {}: {}", sig.id, sig.pattern)],
             )
-        } else if double_ext {
+        } else if is_autorun {
             (
                 "suspicious".to_string(),
                 false,
-                Some("Heuristic.Masquerade.DoubleExt".into()),
+                Some("Heuristic.USB.AutoRunWorm".into()),
+                Some("USBWorm".into()),
+                "HEUR-USB-001".into(),
+                "heuristic".to_string(),
+                "HIGH".to_string(),
+                vec!["USB autorun.inf specifies executable launch directive".into()],
+            )
+        } else if is_bad_lnk {
+            (
+                "suspicious".to_string(),
+                false,
+                Some("Heuristic.USB.MaliciousShortcut".into()),
+                Some("USBWorm".into()),
+                "HEUR-LNK-001".into(),
+                "heuristic".to_string(),
+                "HIGH".to_string(),
+                vec!["Windows .lnk shortcut invokes scripting LOLBin".into()],
+            )
+        } else if is_bad_pdf {
+            (
+                "suspicious".to_string(),
+                false,
+                Some("Heuristic.PDF.AutoExecJS".into()),
+                Some("Exploit".into()),
+                "HEUR-PDF-001".into(),
+                "heuristic".to_string(),
+                "HIGH".to_string(),
+                vec!["PDF combines /OpenAction with embedded /JavaScript".into()],
+            )
+        } else if rtlo_spoof || double_ext || header_ext_mismatch {
+            (
+                "suspicious".to_string(),
+                false,
+                Some("Heuristic.Masquerade.ExtensionSpoof".into()),
                 Some("Trojan".into()),
                 "HEUR-EXT-001".into(),
                 "heuristic".to_string(),
                 "HIGH".to_string(),
-                vec![format!("Deceptive double file extension: {}", target_path)],
+                vec![format!("Deceptive filename/format spoof: {}", target_path)],
             )
         } else if data.starts_with(b"MZ") && pe_inj_apis.len() >= 2 {
             (
@@ -3572,6 +4093,14 @@ pub fn list_virus_signatures() -> Res<Vec<VirusSignatureItem>> {
 #[tauri::command]
 pub fn list_malware_results(state: State<'_, Arc<AppState>>) -> Res<Vec<MalwareScanResult>> {
     Ok(state.malware_results.lock().map_err(je)?.clone())
+}
+
+#[tauri::command]
+pub fn clear_malware_results(state: State<'_, Arc<AppState>>) -> Res<serde_json::Value> {
+    let mut store = state.malware_results.lock().map_err(je)?;
+    let cleared = store.len();
+    store.clear();
+    Ok(serde_json::json!({ "success": true, "cleared": cleared }))
 }
 
 #[tauri::command]
@@ -3907,7 +4436,9 @@ pub fn update_system_settings(
     auto_update_enabled: Option<bool>,
     realtime_av_enabled: Option<bool>,
     auto_remediation_enabled: Option<bool>,
+    desktop_notifications_enabled: Option<bool>,
     state: State<'_, Arc<AppState>>,
+    app: AppHandle,
 ) -> Res<SystemSettings> {
     let mut cfg = state.settings.lock().map_err(je)?;
     if let Some(v) = process_inspection_enabled {
@@ -3934,9 +4465,13 @@ pub fn update_system_settings(
             *r = v;
         }
     }
+    if let Some(v) = desktop_notifications_enabled {
+        cfg.desktop_notifications_enabled = v;
+    }
     let snapshot = cfg.clone();
     drop(cfg);
     state.save_persisted("system_settings.json", &snapshot);
+    let _ = app.emit("settings-updated", &snapshot);
     let _ = state.response_engine.audit_log().append(
         std::process::id(),
         "SETTINGS_UPDATE",

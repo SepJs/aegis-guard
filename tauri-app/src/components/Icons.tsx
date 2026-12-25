@@ -47,11 +47,12 @@ export function NavIcon({ view, size = 15 }: { view: View; size?: number }) {
           <path d="M5.8 8.2L7.3 9.7L10.4 6.6" />
         </svg>
       );
-    case "sandbox":
+    case "devices":
       return (
         <svg {...props}>
-          <path d="M8 2L13.5 5V11L8 14L2.5 11V5L8 2Z" />
-          <path d="M8 8L13.5 5M8 8V14M8 8L2.5 5" />
+          <rect x="4" y="6.5" width="8" height="7" rx="1.5" />
+          <path d="M5.7 6.5V3.5h4.6v3M7.2 4.8v.6M8.8 4.8v.6" />
+          <path d="M8 9.2v2.2" />
         </svg>
       );
     case "journal":

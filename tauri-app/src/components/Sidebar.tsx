@@ -7,7 +7,7 @@ export type View =
   | "processes"
   | "telemetry"
   | "network"
-  | "sandbox"
+  | "devices"
   | "journal"
   | "forensics"
   | "debug"
@@ -21,7 +21,7 @@ const NAV: { id: View; label: string }[] = [
   { id: "telemetry", label: "System Telemetry" },
   { id: "network", label: "Network & IDS" },
   { id: "forensics", label: "Antivirus & Forensics" },
-  { id: "sandbox", label: "Sandbox Lab" },
+  { id: "devices", label: "Connected Devices" },
   { id: "journal", label: "Threat Journal" },
   { id: "intel", label: "Threat Intel" },
   { id: "canary", label: "Canary Tripwires" },
@@ -53,7 +53,7 @@ export default function Sidebar({
           </div>
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="brand-name">AEGIS-GUARD</div>
-            <div className="brand-sub">v1.3.0 · Endpoint IDS</div>
+            <div className="brand-sub">v1.3.1 · Endpoint IDS</div>
           </div>
           {onClose && (
             <button

@@ -1,8 +1,11 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod cli;
+#[cfg(not(target_os = "windows"))]
 mod gui;
 mod ops;
+#[cfg(target_os = "windows")]
+mod win_wizard;
 
 use ops::InstallMode;
 
@@ -23,14 +26,16 @@ fn has_graphical_display() -> bool {
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let force_cli = args.iter().any(|a| a == "--cli" || a == "--headless");
-    let force_gui = args.iter().any(|a| a == "--gui");
-    let auto_yes = args.iter().any(|a| a == "--yes" || a == "-y");
+    let force_cli = args.iter().any(|a| a == "--cli" || a == "--headless" || a == "--silent");
+    let force_gui = args.iter().any(|a| a == "--gui" || a == "--wizard");
+    let auto_yes = args.iter().any(|a| a == "--yes" || a == "-y" || a == "--silent");
     let force_console = args.iter().any(|a| a == "--console");
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("Aegis-Guard v1.3.0 Cross-Platform GTK Installer");
-        println!("Usage: aegis-installer [--gui | --cli] [--desktop | --console] [--yes]");
+        println!("Aegis-Guard v1.3.1 Unified Cross-Platform Installer");
+        println!("  Linux/macOS : GTK3 Visual Wizard (default) or --cli");
+        println!("  Windows     : Native Setup Wizard (default) or --cli / --silent");
+        println!("Usage: aegis-installer [--wizard | --gui | --cli | --silent] [--desktop | --console] [--yes]");
         return Ok(());
     }
 
@@ -40,8 +45,15 @@ fn main() -> anyhow::Result<()> {
         } else {
             InstallMode::Desktop
         };
-        gui::run_gui(mode)
-    } else {
-        cli::run_cli(auto_yes, force_console)
+        #[cfg(target_os = "windows")]
+        {
+            return win_wizard::run_windows_wizard(mode);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return gui::run_gui(mode);
+        }
     }
+
+    cli::run_cli(auto_yes, force_console)
 }

@@ -6,15 +6,20 @@ const W_CONN: f64 = 0.35;
 const W_FD: f64 = 0.15;
 
 pub fn score_observation(obs: &ProcessObservation, baseline: &ProcessBaseline, threshold: f64) -> (f64, f64, f64, f64, String) {
-    let cpu_z  = z_score(obs.cpu_pct, baseline.cpu_mean, baseline.cpu_stddev());
-    let mem_z  = z_score(obs.mem_kb as f64, baseline.mem_mean, baseline.mem_stddev());
-    let conn_z = z_score(obs.conn_count as f64, baseline.conn_mean, baseline.conn_stddev());
-    let fd_z   = z_score(obs.fd_count as f64, baseline.fd_mean, baseline.fd_stddev());
+    let cpu_z  = z_score(obs.cpu_pct, baseline.cpu_mean, baseline.cpu_stddev().max(5.0));
+    let mem_z  = z_score(obs.mem_kb as f64, baseline.mem_mean, baseline.mem_stddev().max(16384.0));
+    let conn_z = z_score(obs.conn_count as f64, baseline.conn_mean, baseline.conn_stddev().max(5.0));
+    let fd_z   = z_score(obs.fd_count as f64, baseline.fd_mean, baseline.fd_stddev().max(20.0));
 
-    let cpu_anom = cpu_z.max(0.0);
-    let mem_anom = mem_z.max(0.0);
-    let conn_anom = conn_z.max(0.0);
-    let fd_anom = fd_z.max(0.0);
+    let cpu_delta  = obs.cpu_pct - baseline.cpu_mean;
+    let mem_delta  = obs.mem_kb as f64 - baseline.mem_mean;
+    let conn_delta = obs.conn_count as f64 - baseline.conn_mean;
+    let fd_delta   = obs.fd_count as f64 - baseline.fd_mean;
+
+    let cpu_anom  = if cpu_delta >= 25.0 { cpu_z } else { 0.0 };
+    let mem_anom  = if mem_delta >= 65536.0 { mem_z } else { 0.0 };
+    let conn_anom = if conn_delta >= 15.0 { conn_z } else { 0.0 };
+    let fd_anom   = if fd_delta >= 50.0 { fd_z } else { 0.0 };
 
     let raw = W_CPU * cpu_anom + W_MEM * mem_anom + W_CONN * conn_anom + W_FD * fd_anom;
     let score = (raw / threshold * 50.0).min(100.0);
@@ -32,4 +37,4 @@ pub fn score_observation(obs: &ProcessObservation, baseline: &ProcessBaseline, t
     (score, cpu_z, mem_z, conn_z, reason)
 }
 
-fn z_score(value: f64, mean: f64, stddev: f64) -> f64 { (value - mean) / stddev.max(0.01) }
+fn z_score(value: f64, mean: f64, stddev: f64) -> f64 { (value - mean) / stddev.max(1.0) }

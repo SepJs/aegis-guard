@@ -20,6 +20,8 @@ pub struct SystemSettings {
     pub realtime_av_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_remediation_enabled: bool,
+    #[serde(default = "default_true")]
+    pub desktop_notifications_enabled: bool,
 }
 
 impl Default for SystemSettings {
@@ -32,6 +34,7 @@ impl Default for SystemSettings {
             auto_update_enabled: true,
             realtime_av_enabled: true,
             auto_remediation_enabled: true,
+            desktop_notifications_enabled: true,
         }
     }
 }
@@ -144,6 +147,89 @@ pub struct MalwareScanResult {
     pub status: String,
 }
 
+pub struct AlertGate {
+    inner: Mutex<AlertGateInner>,
+}
+
+struct AlertGateInner {
+    started_at: std::time::Instant,
+    last_by_key: std::collections::HashMap<String, std::time::Instant>,
+    recent_emits: Vec<std::time::Instant>,
+    suppressed_since_emit: u32,
+}
+
+impl AlertGate {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(AlertGateInner {
+                started_at: std::time::Instant::now(),
+                last_by_key: std::collections::HashMap::new(),
+                recent_emits: Vec::new(),
+                suppressed_since_emit: 0,
+            }),
+        }
+    }
+
+    /// Returns true if an alert notification should be emitted now.
+    /// Enforces a 10s startup grace period, high/critical severity filter,
+    /// 5-minute per-key cooldown, 12s minimum gap, and max 3 alerts per 60s window.
+    pub fn should_emit(&self, key: &str, severity: &str, enabled: bool) -> bool {
+        if !enabled {
+            return false;
+        }
+        let sev = severity.to_ascii_lowercase();
+        if sev != "high" && sev != "critical" {
+            return false;
+        }
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        let startup_grace = std::time::Duration::from_secs(10);
+        let key_cooldown = std::time::Duration::from_secs(5 * 60);
+        let min_gap = std::time::Duration::from_secs(12);
+        let window = std::time::Duration::from_secs(60);
+
+        if now.duration_since(g.started_at) < startup_grace {
+            g.suppressed_since_emit = g.suppressed_since_emit.saturating_add(1);
+            return false;
+        }
+        if let Some(prev) = g.last_by_key.get(key) {
+            if now.duration_since(*prev) < key_cooldown {
+                g.suppressed_since_emit = g.suppressed_since_emit.saturating_add(1);
+                return false;
+            }
+        }
+        g.recent_emits.retain(|t| now.duration_since(*t) < window);
+        if let Some(last) = g.recent_emits.last() {
+            if now.duration_since(*last) < min_gap {
+                g.suppressed_since_emit = g.suppressed_since_emit.saturating_add(1);
+                return false;
+            }
+        }
+        if g.recent_emits.len() >= 3 {
+            g.suppressed_since_emit = g.suppressed_since_emit.saturating_add(1);
+            return false;
+        }
+        if g.last_by_key.len() >= 512 {
+            g.last_by_key.retain(|_, ts| now.duration_since(*ts) < key_cooldown);
+            if g.last_by_key.len() >= 512 {
+                g.last_by_key.clear();
+            }
+        }
+        g.last_by_key.insert(key.to_string(), now);
+        g.recent_emits.push(now);
+        g.suppressed_since_emit = 0;
+        true
+    }
+}
+
+impl Default for AlertGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct AppState {
     pub journal: Mutex<Journal>,
     pub response_engine: ResponseEngine,
@@ -159,6 +245,7 @@ pub struct AppState {
     pub threats_blocked: Mutex<u64>,
     pub last_pruned_ts: Mutex<Option<i64>>,
     pub packets_inspected: Mutex<u64>,
+    pub alert_gate: AlertGate,
 }
 
 impl AppState {

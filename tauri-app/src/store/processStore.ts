@@ -67,6 +67,8 @@ export type ProcessStoreAction =
   | { type: "SET_INCIDENTS"; payload: ThreatIncident[] }
   | { type: "PUSH_INCIDENT"; payload: ThreatIncident }
   | { type: "RESOLVE_INCIDENT"; payload: string }
+  | { type: "RESOLVE_ALL_INCIDENTS" }
+  | { type: "CLEAR_INCIDENTS" }
   | { type: "SET_AUDIT_LOGS"; payload: AuditEntry[] }
   | { type: "PUSH_AUDIT_LOG"; payload: AuditEntry }
   | { type: "SET_NET_ATTACKS"; payload: NetworkAttackEvent[] }
@@ -114,6 +116,24 @@ function prependUniqueById<T extends { id: string }>(
 ): T[] {
   const filtered = list.filter((existing) => existing.id !== item.id);
   return [item, ...filtered].slice(0, maxItems);
+}
+
+const INCIDENT_DEDUP_WINDOW_MS = 10 * 60 * 1000;
+
+function fastIncidentKey(inc: ThreatIncident): string {
+  const rule = (inc.rule || "INC").toUpperCase();
+  const proc = (inc.process || "unknown").toLowerCase();
+  const pid = Number(inc.pid) || 0;
+  return `${rule}:${proc}:${pid}`;
+}
+
+function fastParseTs(ts: string | number | undefined): number {
+  if (typeof ts === "number") return ts;
+  if (!ts) return 0;
+  const num = Number(ts);
+  if (Number.isFinite(num) && num > 1_000_000_000) return num;
+  const parsed = Date.parse(String(ts));
+  return Number.isNaN(parsed) ? 0 : parsed;
 }
 
 export function processReducer(
@@ -252,9 +272,17 @@ export function processReducer(
     }
 
     case "SET_TELEMETRY": {
+      const seen = new Set<string>();
+      const deduped: TelemetryEvent[] = [];
+      for (const item of action.payload) {
+        if (!item?.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+        deduped.push(item);
+        if (deduped.length >= 500) break;
+      }
       return {
         ...state,
-        telemetry: action.payload.slice(0, 500),
+        telemetry: deduped,
       };
     }
 
@@ -267,36 +295,108 @@ export function processReducer(
     }
 
     case "SET_INCIDENTS": {
-      const open = action.payload.filter((i) => !i.resolved).length;
+      const capped = action.payload.slice(0, 300);
+      const open = capped.filter((i) => !i.resolved).length;
       return {
         ...state,
-        incidents: action.payload,
+        incidents: capped,
         openCount: open,
       };
     }
 
     case "PUSH_INCIDENT": {
-      const nextIncidents = prependUniqueById(state.incidents, action.payload, 500);
-      const open = nextIncidents.filter((i) => !i.resolved).length;
+      const inc = action.payload;
+      const now = Date.now();
+      const key = fastIncidentKey(inc);
+      const incTs = fastParseTs(inc.ts) || now;
+
+      let matchIdx = -1;
+      if (!inc.resolved) {
+        const list = state.incidents;
+        for (let i = 0; i < list.length; i++) {
+          const existing = list[i];
+          if (!existing || existing.resolved) continue;
+          if (fastIncidentKey(existing) !== key) continue;
+          const exTs = fastParseTs(existing.ts);
+          if (exTs === 0 || Math.abs(incTs - exTs) < INCIDENT_DEDUP_WINDOW_MS) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+
+      if (matchIdx !== -1) {
+        const existing = state.incidents[matchIdx];
+        const merged: ThreatIncident = {
+          ...existing,
+          risk_score: Math.max(Number(existing.risk_score) || 0, Number(inc.risk_score) || 0),
+          ts: inc.ts || existing.ts,
+          occurrence_count:
+            (Number(existing.occurrence_count) || 1) + Math.max(1, Number(inc.occurrence_count) || 1),
+        };
+        const nextIncidents = state.incidents.slice();
+        nextIncidents[matchIdx] = merged;
+        if (matchIdx > 0) {
+          nextIncidents.splice(matchIdx, 1);
+          nextIncidents.unshift(merged);
+        }
+        return {
+          ...state,
+          incidents: nextIncidents,
+          lastEventTs: now,
+        };
+      }
+
+      const added: ThreatIncident = {
+        ...inc,
+        occurrence_count: Math.max(1, Number(inc.occurrence_count) || 1),
+      };
+      const nextIncidents = prependUniqueById(state.incidents, added, 300);
+      let open = 0;
+      for (let i = 0; i < nextIncidents.length; i++) {
+        if (!nextIncidents[i].resolved) open++;
+      }
       return {
         ...state,
         incidents: nextIncidents,
         openCount: open,
-        lastEventTs: Date.now(),
+        lastEventTs: now,
       };
     }
 
     case "RESOLVE_INCIDENT": {
-      const nextIncidents = state.incidents.map((inc) =>
-        inc.id === action.payload ? { ...inc, resolved: true } : inc
-      );
-      const hasMatch = state.incidents.some((inc) => inc.id === action.payload);
+      let changed = false;
+      let open = 0;
+      const nextIncidents = state.incidents.map((inc) => {
+        if (inc.id === action.payload) {
+          if (!inc.resolved) changed = true;
+          return inc.resolved ? inc : { ...inc, resolved: true };
+        }
+        if (!inc.resolved) open++;
+        return inc;
+      });
       return {
         ...state,
         incidents: nextIncidents,
-        openCount: hasMatch
-          ? nextIncidents.filter((i) => !i.resolved).length
-          : Math.max(0, state.openCount - 1),
+        openCount: changed ? open : state.openCount,
+        lastEventTs: Date.now(),
+      };
+    }
+
+    case "RESOLVE_ALL_INCIDENTS": {
+      return {
+        ...state,
+        incidents: state.incidents.map((inc) => ({ ...inc, resolved: true })),
+        openCount: 0,
+        lastEventTs: Date.now(),
+      };
+    }
+
+    case "CLEAR_INCIDENTS": {
+      return {
+        ...state,
+        incidents: [],
+        openCount: 0,
         lastEventTs: Date.now(),
       };
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# install-gui.sh — Build & Open the Cross-Platform GTK3 Visual Installer for Aegis-Guard v1.3.0
-# Works on Linux and macOS (and MSYS2/Git Bash on Windows).
+# install-gui.sh — Unified Cross-Platform Visual Installer Launcher for Aegis-Guard v1.3.1
+# Linux/macOS: GTK3 Visual Wizard | Windows: Native Setup Wizard (WinForms / NSIS)
 
 set -euo pipefail
 

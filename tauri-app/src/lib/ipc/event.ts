@@ -14,10 +14,14 @@ const SSE_CHANNELS = [
   "net-update",
   "packet-inspection",
   "incident-resolved",
-  "sandbox-update",
+  "incidents-resolved-all",
+  "incidents-cleared",
+  "device-scan-progress",
+  "devices-updated",
   "audit-entry",
   "debug-entry",
   "update-available",
+  "settings-updated",
 ] as const;
 
 let sseConnected = false;

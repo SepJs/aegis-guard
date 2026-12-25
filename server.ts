@@ -25,10 +25,43 @@ import {
   analyzeUrlOrLink,
   computeAuditEntryDigest,
   verifyAuditChainEntries,
+  compareSemver,
+  isSafeGithubDownloadUrl,
+  selectReleaseAssetForPlatform,
+  NotificationGate,
+  DEFAULT_INCIDENT_DEDUP_COOLDOWN_MS,
+  MAX_STORED_INCIDENTS,
+  type ConnectedDevice,
+  parseLsblkDevices,
+  parseProcMounts,
+  isProtectedSystemMount,
+  isSuspiciousDeviceFilename,
+  classifyDeviceRisk,
+  IncidentEngine,
+  LruScanCache,
+  analyzeDnsDomain,
+  analyzeBeaconTiming,
+  correlateIncidentChain,
+  mapRuleToMitreTactic,
+  APP_VERSION_BASE,
+  ENGINE_VERSION_BASE,
+  SIGNATURE_DB_VERSION,
+  VERSION_POLICY,
+  DEFAULT_AUTO_UPDATE_POLICY,
+  parseSha256Sums,
+  verifyBufferSha256,
+  planPlatformUpdateInstall,
+  loadRulePacksFromDir,
+  probeBetaKernelSensor,
+  type UpdateChannel,
 } from "./server-security";
 
-const APP_VERSION = "1.3.0";
-const ENGINE_VERSION = "4.6.0-LINUX";
+const RULES_DIR = path.join(process.cwd(), "rules");
+let activeRulePack = loadRulePacksFromDir(RULES_DIR);
+let lastRuleReloadTs = Date.now();
+
+const APP_VERSION = APP_VERSION_BASE;
+const ENGINE_VERSION = ENGINE_VERSION_BASE;
 
 const app = express();
 const server = http.createServer(app);
@@ -71,6 +104,7 @@ const NET_CONFIG_FILE = path.join(DATA_DIR, "net_defense_config.json");
 const SYSTEM_SETTINGS_FILE = path.join(DATA_DIR, "system_settings.json");
 const CUSTOM_IOCS_FILE = path.join(DATA_DIR, "custom_iocs.json");
 const CANARIES_FILE = path.join(DATA_DIR, "canaries.json");
+const DEVICE_SCANS_FILE = path.join(DATA_DIR, "device_scans.json");
 
 for (const dir of [DATA_DIR, QUARANTINE_DIR, SANDBOX_DIR]) {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -157,11 +191,37 @@ function readJson<T>(filePath: string, fallback: T): T {
 }
 
 function writeJson(filePath: string, data: any) {
+  const tmpPath = `${filePath}.tmp`;
   try {
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
+    const serialized = JSON.stringify(data);
+    fs.writeFileSync(tmpPath, serialized);
+    fs.renameSync(tmpPath, filePath);
   } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
     console.warn(`Failed writing ${filePath}:`, err);
   }
+}
+
+const pendingDebouncedWrites = new Map<string, ReturnType<typeof setTimeout>>();
+function scheduleWriteJson(filePath: string, getData: () => any, delayMs = 750) {
+  if (pendingDebouncedWrites.has(filePath)) return;
+  const timer = setTimeout(async () => {
+    pendingDebouncedWrites.delete(filePath);
+    const tmpPath = `${filePath}.tmp`;
+    try {
+      const serialized = JSON.stringify(getData());
+      await fs.promises.writeFile(tmpPath, serialized);
+      await fs.promises.rename(tmpPath, filePath);
+    } catch (err) {
+      try {
+        await fs.promises.unlink(tmpPath);
+      } catch {}
+      console.warn(`Failed async write ${filePath}:`, err);
+    }
+  }, delayMs);
+  pendingDebouncedWrites.set(filePath, timer);
 }
 
 // -------------------------------------------------------------
@@ -223,7 +283,10 @@ function recordAuditAction(
   const prev_digest = prev ? prev.digest : "0000000000000000000000000000000000000000000000000000000000000000";
 
   const ts_before = Date.now();
-  const digest = computeAuditEntryDigest(prev_digest, action, pid, processName, ts_before);
+  const chainActive = systemSettings.tamper_proof_audit !== false;
+  const digest = chainActive
+    ? computeAuditEntryDigest(prev_digest, action, pid, processName, ts_before)
+    : `UNSIGNED-${ts_before.toString(16)}`;
 
   const entry: RealAuditEntry = {
     id: `audit-${ts_before}-${Math.random().toString(36).slice(2, 6)}`,
@@ -249,12 +312,25 @@ function recordAuditAction(
 // -------------------------------------------------------------
 // Live Stores (Backed by Real System Monitoring & Disk Persistence)
 // -------------------------------------------------------------
-const incidentsStore: any[] = readJson<any[]>(INCIDENTS_FILE, []);
+const rawIncidentsOnDisk = readJson<any[]>(INCIDENTS_FILE, []);
+const incidentEngine = new IncidentEngine<any>({
+  cooldownMs: DEFAULT_INCIDENT_DEDUP_COOLDOWN_MS,
+  maxItems: MAX_STORED_INCIDENTS,
+  stormMaxPerSec: 250,
+  initial: rawIncidentsOnDisk,
+});
+let incidentsStore: any[] = incidentEngine.getAll();
+if (incidentsStore.length !== rawIncidentsOnDisk.length) {
+  writeJson(INCIDENTS_FILE, incidentsStore);
+}
+const fileScanCache = new LruScanCache<any>(2048, 15 * 60 * 1000);
+const beaconHistory = new Map<string, number[]>();
 const telemetryStore: any[] = [];
 const debugLogStore: any[] = [];
 const dnsQueriesStore: any[] = [];
 const networkAttacksStore: any[] = [];
 const malwareResultsStore: any[] = readJson<any[]>(MALWARE_RESULTS_FILE, []);
+let deviceScanHistory: any[] = readJson<any[]>(DEVICE_SCANS_FILE, []);
 let trustedAppsStore: any[] = readJson<any[]>(WHITELIST_FILE, []);
 
 let netDefenseConfig = readJson<any>(NET_CONFIG_FILE, {
@@ -287,17 +363,37 @@ let systemSettings = readJson<{
   net_admin_enabled: boolean;
   tamper_proof_audit: boolean;
   auto_update_enabled: boolean;
+  auto_apply_updates?: boolean;
+  auto_update_channel?: UpdateChannel;
+  auto_update_interval_hours?: number;
   realtime_av_enabled: boolean;
   auto_remediation_enabled?: boolean;
+  desktop_notifications_enabled?: boolean;
 }>(SYSTEM_SETTINGS_FILE, {
   process_inspection_enabled: true,
   active_kill_enabled: true,
   net_admin_enabled: true,
   tamper_proof_audit: true,
-  auto_update_enabled: true,
+  auto_update_enabled: DEFAULT_AUTO_UPDATE_POLICY.auto_update_enabled,
+  auto_apply_updates: DEFAULT_AUTO_UPDATE_POLICY.auto_apply_updates,
+  auto_update_channel: DEFAULT_AUTO_UPDATE_POLICY.channel,
+  auto_update_interval_hours: DEFAULT_AUTO_UPDATE_POLICY.check_interval_hours,
   realtime_av_enabled: true,
   auto_remediation_enabled: false,
+  desktop_notifications_enabled: true,
 });
+if (systemSettings.desktop_notifications_enabled === undefined) {
+  systemSettings.desktop_notifications_enabled = true;
+}
+if (systemSettings.auto_apply_updates === undefined) {
+  systemSettings.auto_apply_updates = DEFAULT_AUTO_UPDATE_POLICY.auto_apply_updates;
+}
+if (!systemSettings.auto_update_channel) {
+  systemSettings.auto_update_channel = DEFAULT_AUTO_UPDATE_POLICY.channel;
+}
+if (!systemSettings.auto_update_interval_hours || systemSettings.auto_update_interval_hours < 1) {
+  systemSettings.auto_update_interval_hours = DEFAULT_AUTO_UPDATE_POLICY.check_interval_hours;
+}
 
 let autoUpdateEnabled = systemSettings.auto_update_enabled;
 let autoRemediationEnabled = Boolean(systemSettings.auto_remediation_enabled);
@@ -305,14 +401,40 @@ let lastPrunedTs: number | null = autoPruneConfig.last_pruned_ts ?? null;
 let filesScannedCount = malwareResultsStore.length;
 let threatsBlockedCount = incidentsStore.filter((i: any) => !i.resolved).length;
 
+const anomalyNotifier = new NotificationGate({
+  cooldownMs: 5 * 60 * 1000,
+  minGapMs: 12 * 1000,
+  windowMs: 60 * 1000,
+  maxPerWindow: 3,
+  startupGraceMs: 10 * 1000,
+  allowedSeverities: ["high", "critical"],
+});
+
+const netAttackNotifier = new NotificationGate({
+  cooldownMs: 5 * 60 * 1000,
+  minGapMs: 12 * 1000,
+  windowMs: 60 * 1000,
+  maxPerWindow: 3,
+  startupGraceMs: 10 * 1000,
+  allowedSeverities: ["high", "critical"],
+});
+
 function recomputeThreatsBlocked() {
-  threatsBlockedCount = incidentsStore.filter((i: any) => !i.resolved).length;
+  threatsBlockedCount = incidentEngine.countOpen();
 }
 
+let telemetrySeq = 0;
+
 function pushTelemetry(ev: any) {
-  telemetryStore.unshift(ev);
+  telemetrySeq += 1;
+  let id = typeof ev?.id === "string" && ev.id.trim() ? ev.id.trim() : `tel-${Date.now()}-${telemetrySeq}`;
+  if (telemetryStore.some((item) => item?.id === id)) {
+    id = `${id}-${telemetrySeq}`;
+  }
+  const normalized = id === ev?.id ? ev : { ...ev, id };
+  telemetryStore.unshift(normalized);
   if (telemetryStore.length > 300) telemetryStore.length = 300;
-  broadcastSse("telemetry-event", ev);
+  broadcastSse("telemetry-event", normalized);
 }
 
 function pushDebug(entry: any) {
@@ -321,21 +443,129 @@ function pushDebug(entry: any) {
   broadcastSse("debug-entry", entry);
 }
 
-function pushIncident(inc: any) {
-  incidentsStore.unshift(inc);
-  if (incidentsStore.length > 500) incidentsStore.length = 500;
-  recomputeThreatsBlocked();
+function scheduleWriteIncidents() {
+  scheduleWriteJson(INCIDENTS_FILE, () => incidentEngine.getAll(), 900);
+}
+
+function flushIncidentsNow() {
+  const pending = pendingDebouncedWrites.get(INCIDENTS_FILE);
+  if (pending) {
+    clearTimeout(pending);
+    pendingDebouncedWrites.delete(INCIDENTS_FILE);
+  }
+  incidentsStore = incidentEngine.getAll();
   writeJson(INCIDENTS_FILE, incidentsStore);
-  broadcastSse("anomaly", inc);
+}
+
+function pushIncident(inc: any) {
+  const enriched = inc.mitre_tactic
+    ? inc
+    : { ...inc, mitre_tactic: mapRuleToMitreTactic(inc.rule, inc.kind) };
+  const result = incidentEngine.upsert(enriched);
+  incidentsStore = incidentEngine.getAll();
+  if (result.stormLimited) return;
+  recomputeThreatsBlocked();
+  scheduleWriteIncidents();
+
+  // Never spam SSE or notification banners for deduplicated repeats
+  if (result.deduplicated) return;
+
+  const notifyEnabled = systemSettings.desktop_notifications_enabled !== false;
+  const key = `${result.item?.rule || "INC"}:${result.item?.process || "unknown"}:${result.item?.pid ?? 0}`;
+  const decision = anomalyNotifier.evaluate(key, String(result.item?.severity || "medium"), notifyEnabled);
+  if (decision.allowed) {
+    broadcastSse(
+      "anomaly",
+      decision.suppressedCount > 0
+        ? { ...result.item, suppressed_count: decision.suppressedCount }
+        : result.item
+    );
+  }
 }
 
 function pushDnsQuery(q: any) {
+  const now = Date.now();
+  const domain = String(q.query || q.domain || "").trim();
   // Avoid duplicate spamming within short window
   const recent = dnsQueriesStore[0];
-  if (recent && recent.query === q.query && recent.process_name === q.process_name && Date.now() - Number(recent.ts) < 5000) {
+  if (recent && recent.query === domain && recent.process_name === q.process_name && now - Number(recent.ts) < 5000) {
     return;
   }
-  dnsQueriesStore.unshift(q);
+
+  let entry = q;
+  if (domain) {
+    const verdict = analyzeDnsDomain(domain);
+    entry = {
+      ...q,
+      entropy: verdict.entropy,
+      is_dga: verdict.is_dga,
+      is_tunnel: verdict.is_tunnel,
+      risk_score: Math.max(Number(q.risk_score) || 0, verdict.risk_score),
+    };
+    if (verdict.risk_score >= 70 && netDefenseConfig.dns_tunneling_guard !== false) {
+      pushIncident({
+        id: `inc-dns-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: "network_anomaly",
+        severity: verdict.risk_score >= 90 ? "critical" : "high",
+        risk_score: verdict.risk_score,
+        pid: Number(q.pid) || 0,
+        ppid: 1,
+        process: String(q.process_name || "dns-resolver"),
+        cmdline: [domain],
+        exe_path: null,
+        rule: "NET-009",
+        confidence: verdict.risk_score >= 85 ? "high" : "medium",
+        reason: `DNS ${verdict.is_tunnel ? "tunneling" : "DGA"} detected for '${domain}' (${verdict.reasons.join(", ")}).`,
+        ancestors: [],
+        ts: new Date(now).toISOString(),
+        resolved: false,
+        digest: crypto.createHash("sha256").update(`NET-009:${domain}`).digest("hex"),
+        mitre_tactic: "Command and Control",
+        mitre_technique: "T1071.004",
+        flags: verdict.reasons,
+      });
+    }
+    // Track periodic DNS callback intervals for C2 beacon detection
+    if (q.process_name && domain) {
+      const bKey = `${String(q.process_name).toLowerCase()}:${domain.toLowerCase()}`;
+      const arr = beaconHistory.get(bKey) || [];
+      arr.push(now);
+      if (arr.length > 16) arr.shift();
+      beaconHistory.set(bKey, arr);
+      if (beaconHistory.size > 512) {
+        const oldestKey = beaconHistory.keys().next().value;
+        if (oldestKey !== undefined) beaconHistory.delete(oldestKey);
+      }
+      if (arr.length >= 6) {
+        const bv = analyzeBeaconTiming(arr);
+        if (bv.is_beacon && bv.confidence >= 70) {
+          pushIncident({
+            id: `inc-bcn-${now}-${Math.random().toString(36).slice(2, 6)}`,
+            kind: "c2_beacon",
+            severity: "high",
+            risk_score: Math.min(95, bv.confidence),
+            pid: Number(q.pid) || 0,
+            ppid: 1,
+            process: String(q.process_name || "unknown"),
+            cmdline: [domain],
+            exe_path: null,
+            rule: "NET-010",
+            confidence: "high",
+            reason: `Periodic C2 beacon pattern detected to '${domain}' (mean ${Math.round(bv.mean_interval_ms / 1000)}s, jitter CV=${bv.jitter_cv}).`,
+            ancestors: [],
+            ts: new Date(now).toISOString(),
+            resolved: false,
+            digest: crypto.createHash("sha256").update(`NET-010:${bKey}`).digest("hex"),
+            mitre_tactic: "Command and Control",
+            mitre_technique: "T1071",
+            flags: ["BEACON_PERIODIC", `JITTER_CV:${bv.jitter_cv}`],
+          });
+        }
+      }
+    }
+  }
+
+  dnsQueriesStore.unshift(entry);
   if (dnsQueriesStore.length > 200) dnsQueriesStore.length = 200;
 }
 
@@ -1497,18 +1727,21 @@ function runKernelPoll(isInitial = false) {
     knownPids = procByPid;
   }
 
-  // Diff live network sockets & real ARP table
+  // Diff live network sockets & real ARP table (gated by Network & IDS policy toggle)
+  const netIdsActive = systemSettings.net_admin_enabled !== false && netDefenseConfig.ids_enabled !== false;
   const conns = parseNetworkConnections(inodeToProc);
   const netDev = readProcNetDev();
   const arpEntries = readProcNetArp();
 
   // Real duplicate MAC detection from /proc/net/arp (zero fake data)
   const macToIps = new Map<string, string[]>();
-  for (const a of arpEntries) {
-    if (a.hw_addr === "00:00:00:00:00:00") continue;
-    const list = macToIps.get(a.hw_addr) || [];
-    list.push(a.ip);
-    macToIps.set(a.hw_addr, list);
+  if (netIdsActive) {
+    for (const a of arpEntries) {
+      if (a.hw_addr === "00:00:00:00:00:00") continue;
+      const list = macToIps.get(a.hw_addr) || [];
+      list.push(a.ip);
+      macToIps.set(a.hw_addr, list);
+    }
   }
   for (const [mac, ips] of macToIps.entries()) {
     if (ips.length > 1) {
@@ -1536,7 +1769,11 @@ function runKernelPoll(isInitial = false) {
         };
         networkAttacksStore.unshift(atk);
         if (networkAttacksStore.length > 200) networkAttacksStore.length = 200;
-        broadcastSse("net-attack", atk);
+        const notifyOn = systemSettings.desktop_notifications_enabled !== false;
+        const arpDecision = netAttackNotifier.evaluate(`NET-ARP-001:${mac}`, atk.severity, notifyOn);
+        if (arpDecision.allowed) {
+          broadcastSse("net-attack", atk);
+        }
       }
     }
   }
@@ -1546,7 +1783,7 @@ function runKernelPoll(isInitial = false) {
     const key = `${c.protocol}:${c.local_ip}:${c.local_port}->${c.remote_ip}:${c.remote_port}:${c.state}`;
     nextSocketKeys.add(key);
 
-    if (!isInitial && !knownSocketKeys.has(key)) {
+    if (netIdsActive && !isInitial && !knownSocketKeys.has(key)) {
       if (c.remote_port === 53 && c.remote_ip !== "0.0.0.0") {
         pushDnsQuery({
           id: `dns-sock-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1588,9 +1825,17 @@ function runKernelPoll(isInitial = false) {
         };
         networkAttacksStore.unshift(atk);
         if (networkAttacksStore.length > 200) networkAttacksStore.length = 200;
-        broadcastSse("net-attack", atk);
+        const notifyOn = systemSettings.desktop_notifications_enabled !== false;
+        const netDecision = netAttackNotifier.evaluate(
+          `${atk.rule}:${atk.source_ip}:${atk.process}`,
+          atk.severity,
+          notifyOn
+        );
+        if (netDecision.allowed) {
+          broadcastSse("net-attack", atk);
+        }
         pushTelemetry({
-          id: `tel-c2-${Date.now()}`,
+          id: `tel-c2-${c.pid}-${c.remote_port}-${Date.now()}-${telemetrySeq + 1}`,
           ts: Date.now(),
           event_type: "NET_C2_DETECTED",
           process: c.process_name,
@@ -1923,11 +2168,13 @@ function performStoragePrune(opts: {
   older_than_ms?: number;
   clean_temp_files?: boolean;
   clean_sandbox?: boolean;
+  clean_pcap?: boolean;
   max_debug_entries?: number;
 }) {
   let freed = 0;
   let filesDeleted = 0;
   let sandboxDeleted = 0;
+  let pcapDeleted = 0;
   const maxAgeMs = Number(opts.older_than_ms) > 0 ? Number(opts.older_than_ms) : 0;
   const cutoffMs = maxAgeMs > 0 ? Date.now() - maxAgeMs : 0;
 
@@ -1957,6 +2204,34 @@ function performStoragePrune(opts: {
       }
     } catch {}
   }
+  if (opts.clean_pcap) {
+    const pcapDir = path.join(DATA_DIR, "pcap");
+    if (fs.existsSync(pcapDir)) {
+      try {
+        for (const f of fs.readdirSync(pcapDir)) {
+          const p = path.join(pcapDir, f);
+          const st = fs.statSync(p);
+          if (cutoffMs > 0 && st.mtimeMs > cutoffMs) continue;
+          freed += st.size;
+          fs.unlinkSync(p);
+          pcapDeleted++;
+          filesDeleted++;
+        }
+      } catch {}
+    }
+    try {
+      for (const f of fs.readdirSync(DATA_DIR)) {
+        if (!f.toLowerCase().endsWith(".pcap") && !f.toLowerCase().endsWith(".pcapng")) continue;
+        const p = path.join(DATA_DIR, f);
+        const st = fs.statSync(p);
+        if (cutoffMs > 0 && st.mtimeMs > cutoffMs) continue;
+        freed += st.size;
+        fs.unlinkSync(p);
+        pcapDeleted++;
+        filesDeleted++;
+      }
+    } catch {}
+  }
 
   const maxDbg = Number(opts.max_debug_entries) || autoPruneConfig.max_debug_entries || 50;
   let dbgDeleted = 0;
@@ -1967,7 +2242,12 @@ function performStoragePrune(opts: {
   lastPrunedTs = Date.now();
   autoPruneConfig.last_pruned_ts = lastPrunedTs;
   writeJson(AUTO_PRUNE_FILE, autoPruneConfig);
-  recordAuditAction("STORAGE_PRUNE", 0, "storage", `Pruned ${filesDeleted} temp/sandbox files (${freed} bytes)`);
+  recordAuditAction(
+    "STORAGE_PRUNE",
+    0,
+    "storage",
+    `Pruned ${filesDeleted} temp/artifact/pcap files (${freed} bytes), ${dbgDeleted} trace entries`
+  );
 
   return {
     success: true,
@@ -1977,9 +2257,271 @@ function performStoragePrune(opts: {
     temp_files_deleted: filesDeleted,
     pruned_temp_files: filesDeleted,
     sandbox_artifacts_deleted: sandboxDeleted,
-    pcap_buffers_deleted: 0,
+    pcap_buffers_deleted: pcapDeleted,
     timestamp: lastPrunedTs,
   };
+}
+
+// -------------------------------------------------------------
+// Real Cross-Platform Auto-Update Engine (Cached + SHA-256 Verified)
+// -------------------------------------------------------------
+const GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/SepJs/aegis-guard/releases/latest";
+const GITHUB_RELEASES_PAGE = "https://github.com/SepJs/aegis-guard/releases";
+const UPDATES_DIR = path.join(DATA_DIR, "updates");
+const UPDATE_CACHE_TTL_MS = 15 * 60 * 1000;
+
+let cachedUpdateResult: { fetchedAt: number; info: any } | null = null;
+let lastNotifiedUpdateVersion: string | null = null;
+let updateSchedulerTimer: ReturnType<typeof setInterval> | null = null;
+
+const updateState: {
+  phase: "idle" | "checking" | "available" | "downloading" | "verifying" | "ready_to_install" | "up_to_date" | "offline" | "error";
+  progress_pct: number;
+  downloaded_path: string | null;
+  verified_sha256: string | null;
+  last_checked_ts: number | null;
+  last_error: string | null;
+  install_plan: ReturnType<typeof planPlatformUpdateInstall> | null;
+} = {
+  phase: "idle",
+  progress_pct: 0,
+  downloaded_path: null,
+  verified_sha256: null,
+  last_checked_ts: null,
+  last_error: null,
+  install_plan: null,
+};
+
+function emitUpdateState() {
+  broadcastSse("update-state", {
+    ...updateState,
+    auto_update_enabled: autoUpdateEnabled,
+    auto_apply_updates: Boolean(systemSettings.auto_apply_updates),
+    channel: systemSettings.auto_update_channel || "stable",
+    check_interval_hours: systemSettings.auto_update_interval_hours || 6,
+  });
+}
+
+async function checkForAppUpdate(force = false): Promise<any> {
+  const now = Date.now();
+  if (!force && cachedUpdateResult && now - cachedUpdateResult.fetchedAt < UPDATE_CACHE_TTL_MS) {
+    return {
+      ...cachedUpdateResult.info,
+      source: "cache",
+      auto_update_enabled: autoUpdateEnabled,
+      auto_apply_updates: Boolean(systemSettings.auto_apply_updates),
+      channel: systemSettings.auto_update_channel || "stable",
+      check_interval_hours: systemSettings.auto_update_interval_hours || 6,
+      phase: updateState.phase,
+    };
+  }
+
+  updateState.phase = "checking";
+  updateState.last_error = null;
+  emitUpdateState();
+
+  const baseOffline = (error: string) => {
+    updateState.phase = "offline";
+    updateState.last_checked_ts = now;
+    updateState.last_error = error;
+    emitUpdateState();
+    return {
+      current_version: APP_VERSION,
+      engine_version: ENGINE_VERSION,
+      signature_db_version: SIGNATURE_DB_VERSION,
+      latest_version: APP_VERSION,
+      update_available: false,
+      release_url: GITHUB_RELEASES_PAGE,
+      release_notes: "",
+      checked_at: now,
+      source: "offline",
+      error,
+      auto_update_enabled: autoUpdateEnabled,
+      auto_apply_updates: Boolean(systemSettings.auto_apply_updates),
+      channel: systemSettings.auto_update_channel || "stable",
+      check_interval_hours: systemSettings.auto_update_interval_hours || 6,
+      phase: "offline",
+    };
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const resp = await fetch(GITHUB_LATEST_RELEASE_URL, {
+      headers: {
+        "User-Agent": `aegis-guard/${APP_VERSION}`,
+        Accept: "application/vnd.github+json",
+      },
+      signal: controller.signal,
+    });
+
+    if (resp.status === 403 || resp.status === 429) {
+      return baseOffline("GitHub API rate limit reached. Try again later.");
+    }
+    if (resp.status === 404) {
+      return baseOffline("No published GitHub release found yet.");
+    }
+    if (!resp.ok) {
+      return baseOffline(`GitHub API returned HTTP ${resp.status}.`);
+    }
+
+    const release: any = await resp.json();
+    const rawTag = String(release?.tag_name || "").trim();
+    const latestVersion = rawTag.replace(/^v/i, "") || APP_VERSION;
+    const updateAvailable = compareSemver(latestVersion, APP_VERSION) > 0;
+    const assets = Array.isArray(release?.assets) ? release.assets : [];
+    const selected = selectReleaseAssetForPlatform(assets, os.platform(), os.arch());
+    const releaseUrl = isSafeGithubDownloadUrl(release?.html_url)
+      ? release.html_url
+      : GITHUB_RELEASES_PAGE;
+    const releaseNotes = String(release?.body || "").trim().slice(0, 420);
+    const installPlan = selected.download_asset_name
+      ? planPlatformUpdateInstall(
+          os.platform(),
+          os.arch(),
+          selected.download_asset_name,
+          path.join(UPDATES_DIR, selected.download_asset_name)
+        )
+      : null;
+
+    updateState.phase = updateAvailable ? "available" : "up_to_date";
+    updateState.last_checked_ts = Date.now();
+    updateState.last_error = null;
+    updateState.install_plan = installPlan;
+    emitUpdateState();
+
+    const info = {
+      current_version: APP_VERSION,
+      engine_version: ENGINE_VERSION,
+      signature_db_version: SIGNATURE_DB_VERSION,
+      latest_version: latestVersion,
+      update_available: updateAvailable,
+      release_url: releaseUrl,
+      release_notes: releaseNotes,
+      published_at: release?.published_at || undefined,
+      download_url: selected.download_url,
+      download_asset_name: selected.download_asset_name,
+      checksums_url: selected.checksums_url,
+      checked_at: updateState.last_checked_ts,
+      source: "github",
+      auto_update_enabled: autoUpdateEnabled,
+      auto_apply_updates: Boolean(systemSettings.auto_apply_updates),
+      channel: systemSettings.auto_update_channel || "stable",
+      check_interval_hours: systemSettings.auto_update_interval_hours || 6,
+      phase: updateState.phase,
+      install_plan: installPlan,
+    };
+
+    cachedUpdateResult = { fetchedAt: Date.now(), info };
+    return info;
+  } catch (err: any) {
+    const msg =
+      err?.name === "AbortError"
+        ? "Update check timed out (8s)."
+        : "Network unreachable — unable to reach GitHub Releases.";
+    return baseOffline(msg);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function downloadAndVerifyUpdate(): Promise<any> {
+  const info = cachedUpdateResult?.info || (await checkForAppUpdate(true));
+  if (!info.update_available || info.source === "offline") {
+    return {
+      ok: false,
+      phase: updateState.phase,
+      message: info.error || `Already up to date (v${APP_VERSION}).`,
+      install_plan: updateState.install_plan,
+    };
+  }
+  if (!info.download_url || !isSafeGithubDownloadUrl(info.download_url)) {
+    return {
+      ok: false,
+      phase: "error",
+      message: "No verified HTTPS GitHub asset found for this OS/architecture.",
+      install_plan: updateState.install_plan,
+    };
+  }
+  if (!info.checksums_url || !isSafeGithubDownloadUrl(info.checksums_url)) {
+    return {
+      ok: false,
+      phase: "error",
+      message: "Refusing auto-download without SHA256SUMS.txt manifest.",
+      install_plan: updateState.install_plan,
+    };
+  }
+
+  try {
+    if (!fs.existsSync(UPDATES_DIR)) fs.mkdirSync(UPDATES_DIR, { recursive: true });
+    updateState.phase = "downloading";
+    updateState.progress_pct = 20;
+    updateState.last_error = null;
+    emitUpdateState();
+
+    const sumsResp = await fetch(info.checksums_url, {
+      headers: { "User-Agent": `aegis-guard/${APP_VERSION}` },
+    });
+    if (!sumsResp.ok) throw new Error(`Failed fetching SHA256SUMS.txt (HTTP ${sumsResp.status}).`);
+    const sumsMap = parseSha256Sums(await sumsResp.text());
+    const assetName = path.basename(String(info.download_asset_name || "aegis-update"));
+    const expectedHash = sumsMap.get(assetName);
+    if (!expectedHash) {
+      throw new Error(`Checksum entry missing for ${assetName} in SHA256SUMS.txt.`);
+    }
+
+    const binResp = await fetch(info.download_url, {
+      headers: { "User-Agent": `aegis-guard/${APP_VERSION}` },
+    });
+    if (!binResp.ok) throw new Error(`Failed downloading ${assetName} (HTTP ${binResp.status}).`);
+    const arrBuf = await binResp.arrayBuffer();
+    const buf = Buffer.from(arrBuf);
+
+    updateState.phase = "verifying";
+    updateState.progress_pct = 80;
+    emitUpdateState();
+
+    const verify = verifyBufferSha256(buf, expectedHash);
+    if (!verify.ok) {
+      throw new Error(`SHA-256 mismatch! Expected ${verify.expected.slice(0, 12)}..., got ${verify.actual.slice(0, 12)}...`);
+    }
+
+    const targetPath = path.join(UPDATES_DIR, assetName);
+    const tmpPath = `${targetPath}.part`;
+    await fs.promises.writeFile(tmpPath, buf);
+    await fs.promises.rename(tmpPath, targetPath);
+
+    const installPlan = planPlatformUpdateInstall(os.platform(), os.arch(), assetName, targetPath);
+    updateState.phase = "ready_to_install";
+    updateState.progress_pct = 100;
+    updateState.downloaded_path = targetPath;
+    updateState.verified_sha256 = verify.actual;
+    updateState.install_plan = installPlan;
+    emitUpdateState();
+
+    recordAuditAction(
+      "UPDATE_VERIFIED",
+      process.pid,
+      assetName,
+      `Downloaded and SHA-256 verified v${info.latest_version} (${verify.actual.slice(0, 16)}...)`
+    );
+
+    return {
+      ok: true,
+      phase: "ready_to_install",
+      downloaded_path: targetPath,
+      sha256: verify.actual,
+      latest_version: info.latest_version,
+      install_plan: installPlan,
+      message: `Verified v${info.latest_version} for ${os.platform()}/${os.arch()} (SHA-256 OK). Ready to install.`,
+    };
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    updateState.phase = "error";
+    updateState.last_error = msg;
+    emitUpdateState();
+    return { ok: false, phase: "error", message: msg };
+  }
 }
 
 runKernelPoll(true);
@@ -1989,12 +2531,41 @@ setInterval(() => {
   const intervalMs = Math.max(1, Number(autoPruneConfig.interval_hours) || 6) * 3600 * 1000;
   if (!lastPrunedTs || Date.now() - lastPrunedTs >= intervalMs) {
     performStoragePrune({
+      older_than_ms: Math.max(1, Number(autoPruneConfig.retention_days) || 14) * 24 * 3600 * 1000,
       clean_temp_files: autoPruneConfig.clean_temp_files,
       clean_sandbox: autoPruneConfig.clean_sandbox_artifacts,
+      clean_pcap: autoPruneConfig.clean_pcap_buffers,
       max_debug_entries: autoPruneConfig.max_debug_entries,
     });
   }
 }, 60000);
+
+const runBackgroundUpdateCheck = async () => {
+  if (!autoUpdateEnabled) return;
+  const info = await checkForAppUpdate(false);
+  if (
+    info.update_available &&
+    info.source !== "offline" &&
+    info.latest_version !== lastNotifiedUpdateVersion
+  ) {
+    lastNotifiedUpdateVersion = info.latest_version;
+    broadcastSse("update-available", info);
+    if (systemSettings.auto_apply_updates) {
+      await downloadAndVerifyUpdate();
+    }
+  }
+};
+
+function rescheduleAutoUpdateTimer() {
+  if (updateSchedulerTimer) {
+    clearInterval(updateSchedulerTimer);
+    updateSchedulerTimer = null;
+  }
+  const hrs = Math.max(1, Math.min(168, Number(systemSettings.auto_update_interval_hours) || 6));
+  updateSchedulerTimer = setInterval(runBackgroundUpdateCheck, hrs * 3600 * 1000);
+}
+setTimeout(runBackgroundUpdateCheck, 12000);
+rescheduleAutoUpdateTimer();
 
 // -------------------------------------------------------------
 // Real Shannon Entropy & Binary-Safe Antivirus Engine
@@ -2169,9 +2740,20 @@ function scanFileSystemEntropy(targetPath: string, rawContent?: any): any {
   };
 }
 
-function scanRealBytesForViruses(targetLabel: string, buf: Buffer): any {
+function scanRealBytesForViruses(targetLabel: string, buf: Buffer, statKey?: string): any {
   filesScannedCount++;
-  return scanBytesWithEngine(targetLabel, buf, trustedAppsStore, threatIntelFeed);
+  if (statKey) {
+    const cached = fileScanCache.get(statKey);
+    if (cached) {
+      return { ...cached, file_path: targetLabel, scanned_at: Date.now(), cache_hit: true };
+    }
+  }
+  const result = scanBytesWithEngine(targetLabel, buf, trustedAppsStore, threatIntelFeed);
+  // Cache clean verdicts keyed by path:size:mtimeMs to avoid redundant deep scans
+  if (statKey && result.status === "clean") {
+    fileScanCache.set(statKey, result);
+  }
+  return result;
 }
 
 // -------------------------------------------------------------
@@ -2321,172 +2903,463 @@ function loadSavedCanaries() {
 loadSavedCanaries();
 
 // -------------------------------------------------------------
-// Real Sandbox Directory Containment & Detonation Analyzer
+// Real Connected Devices & Removable Media Malware Scanner
 // -------------------------------------------------------------
-function listSandboxReportsFromDisk(): any[] {
-  const reports: any[] = [];
+function discoverUsbPeripherals(): Array<{
+  id: string;
+  bus: string;
+  device: string;
+  vendor_product: string;
+  description: string;
+  hid_risk: boolean;
+}> {
+  if (process.platform !== "linux") return [];
   try {
-    const dirs = fs.readdirSync(SANDBOX_DIR);
-    for (const d of dirs) {
-      const reportPath = path.join(SANDBOX_DIR, d, "report.json");
-      if (fs.existsSync(reportPath)) {
-        try {
-          reports.push(JSON.parse(fs.readFileSync(reportPath, "utf8")));
-        } catch {}
-      }
-    }
-  } catch {}
-  return reports.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+    const out = execSync("lsusb 2>/dev/null", { encoding: "utf8", timeout: 4000 });
+    return out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line, idx) => {
+        const m = line.match(/^Bus\s+(\d+)\s+Device\s+(\d+):\s+ID\s+([0-9a-fA-F:]+)\s+(.*)$/);
+        const desc = m ? m[4].trim() : line;
+        const low = desc.toLowerCase();
+        const hidRisk =
+          low.includes("rubber ducky") ||
+          low.includes("teensy") ||
+          low.includes("flipper") ||
+          low.includes("digispark") ||
+          low.includes("malduino") ||
+          low.includes("arduino") ||
+          low.includes("mass storage") ||
+          low.includes("flash");
+        return {
+          id: m ? `usb-${m[1]}-${m[2]}-${m[3]}` : `usb-${idx}`,
+          bus: m ? m[1] : "—",
+          device: m ? m[2] : "—",
+          vendor_product: m ? m[3] : "—",
+          description: desc,
+          hid_risk: hidRisk,
+        };
+      });
+  } catch {
+    return [];
+  }
 }
 
-function inspectRealSandboxTarget(
-  samplePathOrName: string,
-  isolationType: string,
-  networkConfinement: string,
-  sampleBytes?: Buffer
-): any {
-  const jail_id = `jail-${crypto.randomBytes(4).toString("hex")}`;
-  const jailDir = path.join(SANDBOX_DIR, jail_id);
-  fs.mkdirSync(jailDir, { recursive: true });
-
-  const start = Date.now();
-  let buf = sampleBytes;
-  const resolvedInput = path.resolve(samplePathOrName);
-  let loadedFromDisk = false;
-  if (!buf && fs.existsSync(resolvedInput) && fs.statSync(resolvedInput).isFile()) {
-    buf = safeReadBoundedFile(resolvedInput, 16 * 1024 * 1024) ?? undefined;
-    loadedFromDisk = Boolean(buf);
-  }
-  if (!buf) {
-    throw new Error(`Target file not found on disk and no file bytes uploaded: ${samplePathOrName}`);
-  }
-
-  let unshareStatus = `${isolationType} (Static + Byte Inspection)`;
+function discoverConnectedDevices(): ConnectedDevice[] {
+  let devices: ConnectedDevice[] = [];
+  let rawMounts = "";
   try {
-    execSync("which unshare", { stdio: "ignore" });
-    unshareStatus = `${isolationType} (unshare available on host)`;
+    if (fs.existsSync("/proc/mounts")) {
+      rawMounts = fs.readFileSync("/proc/mounts", "utf8");
+    }
   } catch {}
 
-  const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-  const entropy = calculateShannonEntropy(buf);
-  const isolatedCopy = path.join(jailDir, path.basename(samplePathOrName));
-  fs.writeFileSync(isolatedCopy, buf);
-  fs.chmodSync(isolatedCopy, 0o400);
+  if (process.platform === "linux") {
+    try {
+      const lsblkJson = execSync(
+        "lsblk -J -o NAME,PATH,LABEL,MODEL,SERIAL,TRAN,RM,HOTPLUG,RO,SIZE,TYPE,FSTYPE,MOUNTPOINT,VENDOR 2>/dev/null",
+        { encoding: "utf8", timeout: 5000 }
+      );
+      devices = parseLsblkDevices(lsblkJson, rawMounts);
+    } catch {}
 
-  const observed: any[] = [];
-  const mitreSet = new Set<string>();
-  const evasionList: string[] = [];
+    // Augment with mounted removable/external/network shares from /proc/mounts missed by lsblk
+    const seenMounts = new Set(devices.map((d) => d.mount_point).filter(Boolean));
+    const parsedMounts = parseProcMounts(rawMounts);
+    for (const m of parsedMounts) {
+      if (seenMounts.has(m.mount_point)) continue;
+      const mp = m.mount_point;
+      const isExternalPath =
+        mp.startsWith("/media/") ||
+        mp.startsWith("/mnt/") ||
+        mp.startsWith("/run/media/") ||
+        ["cifs", "smb", "smbfs", "nfs", "nfs4", "sshfs", "fuse.sshfs", "vfat", "exfat", "ntfs", "fuseblk"].includes(m.fstype.toLowerCase());
+      const isPrimaryRoot = mp === "/";
+      if (!isExternalPath && !isPrimaryRoot) continue;
 
-  // Real ELF header check
-  const isElf = buf.length >= 16 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46;
-  const is64 = isElf && buf[4] === 2;
-  const textSample = buf.slice(0, Math.min(buf.length, 65536)).toString("utf8");
-  const isScript = textSample.startsWith("#!");
-
-  observed.push({
-    timestamp: new Date().toISOString(),
-    category: "StaticHeader",
-    operation: isElf ? "ELF_HEADER_PARSE" : isScript ? "SHEBANG_PARSE" : "BYTE_PROFILE",
-    target: isolatedCopy,
-    risk: entropy > 7.4 ? "high" : "low",
-    severity: entropy > 7.4 ? "high" : "low",
-    description: isElf
-      ? `ELF ${is64 ? "64-bit" : "32-bit"} binary verified (${buf.length} bytes, entropy ${entropy}/8.0).`
-      : isScript
-      ? `Executable script (${textSample.split("\n")[0].slice(0, 60)}) — entropy ${entropy}/8.0.`
-      : `Raw file (${buf.length} bytes, Shannon entropy ${entropy}/8.0).`,
-  });
-
-  if (entropy > 7.4) {
-    evasionList.push(`High Shannon Entropy (${entropy}/8.0 — possible packing/encryption)`);
-    mitreSet.add("T1027: Obfuscated Files or Information");
+      const isNet = ["cifs", "smb", "smbfs", "nfs", "nfs4", "sshfs", "fuse.sshfs"].includes(m.fstype.toLowerCase());
+      const isRemovable =
+        mp.startsWith("/media/") || mp.startsWith("/mnt/") || mp.startsWith("/run/media/") ||
+        ["vfat", "exfat"].includes(m.fstype.toLowerCase());
+      const bus: ConnectedDevice["bus"] = isNet
+        ? "Network"
+        : isRemovable
+        ? "USB"
+        : isPrimaryRoot
+        ? "SATA"
+        : "External";
+      const readonly = m.options.includes("ro");
+      const noexec = m.options.includes("noexec");
+      const nosuid = m.options.includes("nosuid");
+      const risk = classifyDeviceRisk({
+        bus,
+        removable: isRemovable,
+        hotplug: isRemovable,
+        mount_point: mp,
+        readonly,
+        noexec,
+        nosuid,
+        fstype: m.fstype,
+      });
+      devices.push({
+        id: `mnt-${mp.replace(/[^a-zA-Z0-9_-]/g, "_") || "root"}`,
+        name: path.basename(mp) || "root",
+        label: isPrimaryRoot ? "System Root Filesystem" : path.basename(mp) || m.device,
+        device_path: m.device,
+        mount_point: mp,
+        bus,
+        vendor: isNet ? "Network Share" : isPrimaryRoot ? "Host OS" : "External Media",
+        model: m.device,
+        serial: "—",
+        fstype: m.fstype,
+        size: "—",
+        removable: isRemovable,
+        hotplug: isRemovable,
+        readonly,
+        noexec,
+        nosuid,
+        is_system_mount: isProtectedSystemMount(mp),
+        risk_level: risk.risk_level,
+        risk_reasons: risk.risk_reasons,
+        last_scan_ts: null,
+        last_scan_status: "unscanned",
+        last_infected_count: 0,
+        last_suspicious_count: 0,
+        last_files_scanned: 0,
+      });
+      seenMounts.add(mp);
+    }
+  } else if (process.platform === "darwin") {
+    try {
+      const volsDir = "/Volumes";
+      if (fs.existsSync(volsDir)) {
+        for (const name of fs.readdirSync(volsDir)) {
+          const mp = path.join(volsDir, name);
+          const isRoot = name === "Macintosh HD";
+          const bus: ConnectedDevice["bus"] = isRoot ? "NVMe" : "External";
+          const risk = classifyDeviceRisk({
+            bus,
+            removable: !isRoot,
+            hotplug: !isRoot,
+            mount_point: mp,
+            readonly: false,
+            noexec: false,
+            nosuid: false,
+            fstype: isRoot ? "apfs" : "exfat/apfs",
+          });
+          devices.push({
+            id: `vol-${name.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+            name,
+            label: name,
+            device_path: mp,
+            mount_point: mp,
+            bus,
+            vendor: isRoot ? "Apple Internal" : "External Volume",
+            model: name,
+            serial: "—",
+            fstype: isRoot ? "apfs" : "unknown",
+            size: "—",
+            removable: !isRoot,
+            hotplug: !isRoot,
+            readonly: false,
+            noexec: false,
+            nosuid: false,
+            is_system_mount: isRoot,
+            risk_level: risk.risk_level,
+            risk_reasons: risk.risk_reasons,
+            last_scan_ts: null,
+            last_scan_status: "unscanned",
+          });
+        }
+      }
+    } catch {}
+  } else if (process.platform === "win32") {
+    try {
+      const psOut = execSync(
+        'powershell -NoProfile -Command "Get-Volume | Where-Object {$_.DriveLetter} | Select-Object DriveLetter,FileSystemLabel,FileSystem,DriveType,Size | ConvertTo-Json -Compress"',
+        { encoding: "utf8", timeout: 6000 }
+      );
+      const parsed = JSON.parse(psOut);
+      const rows = Array.isArray(parsed) ? parsed : [parsed];
+      for (const r of rows) {
+        if (!r?.DriveLetter) continue;
+        const mp = `${r.DriveLetter}:\\`;
+        const isRem = String(r.DriveType || "").toLowerCase() === "removable";
+        const bus: ConnectedDevice["bus"] = isRem ? "USB" : "SATA";
+        const risk = classifyDeviceRisk({
+          bus,
+          removable: isRem,
+          hotplug: isRem,
+          mount_point: mp,
+          readonly: false,
+          noexec: false,
+          nosuid: false,
+          fstype: String(r.FileSystem || "ntfs"),
+        });
+        devices.push({
+          id: `win-${r.DriveLetter}`,
+          name: `${r.DriveLetter}:`,
+          label: r.FileSystemLabel || `Local Disk (${r.DriveLetter}:)`,
+          device_path: mp,
+          mount_point: mp,
+          bus,
+          vendor: isRem ? "Removable Media" : "Internal Disk",
+          model: String(r.DriveType || "Volume"),
+          serial: "—",
+          fstype: String(r.FileSystem || "unknown"),
+          size: r.Size ? `${(Number(r.Size) / 1024 / 1024 / 1024).toFixed(1)} GB` : "—",
+          removable: isRem,
+          hotplug: isRem,
+          readonly: false,
+          noexec: false,
+          nosuid: false,
+          is_system_mount: String(r.DriveLetter).toUpperCase() === "C",
+          risk_level: risk.risk_level,
+          risk_reasons: risk.risk_reasons,
+          last_scan_ts: null,
+          last_scan_status: "unscanned",
+        });
+      }
+    } catch {}
   }
 
-  // Real IOC extraction from actual file bytes
-  const extractedIps = Array.from(new Set(textSample.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || [])).slice(0, 20);
-  const extractedUrls = Array.from(new Set(textSample.match(/https?:\/\/[a-zA-Z0-9._:/?=&%-]+/g) || [])).slice(0, 20);
-  const extractedDomains = Array.from(
-    new Set(
-      extractedUrls
-        .map((u) => {
-          try {
-            return new URL(u).hostname;
-          } catch {
-            return "";
-          }
-        })
-        .filter(Boolean)
-    )
-  );
-
-  for (const ip of extractedIps) {
-    const intel = threatIntelFeed.find((e) => e.ioc === ip);
-    observed.push({
-      timestamp: new Date().toISOString(),
-      category: "EmbeddedString",
-      operation: "STRING_IP_EXTRACT",
-      target: ip,
-      risk: intel ? "critical" : "medium",
-      severity: intel ? "critical" : "medium",
-      description: intel ? `Matched Threat Intel feed (${intel.threat_type})` : `Embedded IPv4 literal found in bytes`,
+  // Fallback safe entry so users always have a real inspectable host volume
+  if (devices.length === 0) {
+    devices.push({
+      id: "host-data-dir",
+      name: "data",
+      label: "Host Security Data Directory",
+      device_path: DATA_DIR,
+      mount_point: DATA_DIR,
+      bus: "External",
+      vendor: "Local Host",
+      model: os.hostname(),
+      serial: "—",
+      fstype: "localfs",
+      size: "—",
+      removable: false,
+      hotplug: false,
+      readonly: false,
+      noexec: false,
+      nosuid: false,
+      is_system_mount: false,
+      risk_level: "LOW",
+      risk_reasons: ["Local filesystem storage"],
+      last_scan_ts: null,
+      last_scan_status: "unscanned",
     });
   }
 
-  const avScan = scanRealBytesForViruses(isolatedCopy, buf);
-  let riskScore = entropy > 7.4 ? 55 : 15;
-  if (avScan.is_infected) {
-    riskScore = 95;
-    observed.push({
-      timestamp: new Date().toISOString(),
-      category: "Signature",
-      operation: "BYTE_SIGNATURE_HIT",
-      target: avScan.rule_matched,
-      risk: "critical",
-      severity: "critical",
-      description: `Matched signature: ${avScan.malware_name} (${avScan.family})`,
-    });
-  }
-  if (extractedIps.some((ip) => threatIntelFeed.some((e) => e.ioc === ip))) {
-    riskScore = Math.max(riskScore, 90);
-    mitreSet.add("T1071: Application Layer Protocol");
+  // Attach latest scan verdict per device mount or ID
+  for (const dev of devices) {
+    const latest = deviceScanHistory.find(
+      (h) => h.device_id === dev.id || (dev.mount_point && h.mount_point === dev.mount_point)
+    );
+    if (latest) {
+      dev.last_scan_ts = latest.ts;
+      dev.last_scan_status = latest.infected_count > 0 ? "infected" : latest.suspicious_count > 0 ? "suspicious" : "clean";
+      dev.last_infected_count = latest.infected_count || 0;
+      dev.last_suspicious_count = latest.suspicious_count || 0;
+      dev.last_files_scanned = latest.files_scanned || 0;
+    }
   }
 
-  const threatLevel =
-    riskScore >= 90 ? "CRITICAL" : riskScore >= 70 ? "HIGH" : riskScore >= 35 ? "MEDIUM" : "LOW";
+  // Sort removable / USB / External devices first
+  const rank = (d: ConnectedDevice) =>
+    d.bus === "USB" ? 0 : d.removable ? 1 : d.bus === "SD/MMC" || d.bus === "Thunderbolt" ? 2 : d.bus === "Network" ? 3 : d.is_system_mount ? 5 : 4;
+  return devices.sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label));
+}
 
-  const report = {
-    jail_id,
-    sample_name: path.basename(samplePathOrName),
-    family: avScan.family || (isElf ? "ELF Binary" : isScript ? "Script" : "File"),
-    status: "analyzed",
-    isolation_type: unshareStatus,
-    network_confinement: networkConfinement,
-    sha: sha256.slice(0, 16),
-    sha256,
-    created_at: new Date().toISOString(),
-    runtime_ms: Math.max(1, Date.now() - start),
-    blueprint: {
-      dynamic_risk_rating: riskScore,
-      threat_level: threatLevel,
-      threat_summary: `Read-only byte & header inspection of '${path.basename(samplePathOrName)}' (${loadedFromDisk ? "loaded from disk" : "uploaded bytes"}, ${buf.length} bytes, entropy ${entropy}/8.0). No unverified behaviors synthesized.`,
-      killchain_phase: avScan.is_infected ? "Matched Known Signature" : "Static Inspection",
-      evasion_mechanisms: evasionList.length > 0 ? evasionList : ["None observed in static bytes"],
-      unpacking_detected: entropy > 7.4,
-      remediation_command: `rm -rf ${jailDir}`,
-    },
-    extracted_iocs: {
-      ips: extractedIps,
-      domains: extractedDomains,
-      dropped_files: [isolatedCopy],
-      mutex_or_pipes: [],
-    },
-    mitre_techniques_observed: Array.from(mitreSet),
-    observed_behaviors: observed,
+function deepScanDevicePath(
+  deviceId: string,
+  deviceLabel: string,
+  targetPath: string,
+  opts: { maxFiles?: number; maxDepth?: number; maxFileBytes?: number } = {}
+) {
+  const resolvedRoot = path.resolve(targetPath);
+  if (!fs.existsSync(resolvedRoot)) {
+    throw new Error(`Device path does not exist or is not mounted: ${resolvedRoot}`);
+  }
+  const stRoot = fs.statSync(resolvedRoot);
+  if (!stRoot.isDirectory() && !stRoot.isFile()) {
+    throw new Error(`Unsupported target type: ${resolvedRoot}`);
+  }
+
+  const maxFiles = Math.min(Math.max(10, Number(opts.maxFiles) || 250), 1000);
+  const maxDepth = Math.min(Math.max(1, Number(opts.maxDepth) || 4), 8);
+  const maxFileBytes = Math.min(Math.max(64 * 1024, Number(opts.maxFileBytes) || 8 * 1024 * 1024), 16 * 1024 * 1024);
+
+  const startMs = Date.now();
+  const findings: any[] = [];
+  const suspiciousNames: Array<{ path: string; reasons: string[] }> = [];
+  let filesScanned = 0;
+  let skipped = 0;
+  let lastProgressEmit = 0;
+
+  const SKIP_DIRS = new Set([
+    "proc", "sys", "dev", "run", "node_modules", ".git", "target",
+    ".playwright-cli", "quarantine_vault", "quarantine", "lost+found",
+  ]);
+
+  const inspectOneFile = (full: string) => {
+    if (filesScanned >= maxFiles) return;
+    if (isAegisOwnSourceFile(full)) {
+      skipped++;
+      return;
+    }
+    const rel = path.relative(resolvedRoot, full) || path.basename(full);
+    const nameCheck = isSuspiciousDeviceFilename(rel);
+    if (nameCheck.suspicious) {
+      suspiciousNames.push({ path: full, reasons: nameCheck.reasons });
+    }
+    try {
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size === 0 || lst.size > maxFileBytes) {
+        skipped++;
+        return;
+      }
+      const buf = safeReadBoundedFile(full, maxFileBytes);
+      if (!buf) {
+        skipped++;
+        return;
+      }
+      const statKey = `${full}:${lst.size}:${Math.floor(lst.mtimeMs)}`;
+      const res = scanRealBytesForViruses(full, buf, statKey);
+      filesScanned++;
+
+      // Escalate clean files that carry USB-worm autorun/RTLO filename markers
+      if (res.status === "clean" && nameCheck.suspicious && nameCheck.reasons.some((r) => r === "AUTORUN_INF_FILE" || r === "UNICODE_RTLO_SPOOF" || r === "HIDDEN_EXECUTABLE" || r === "DOUBLE_EXTENSION_MASQUERADE")) {
+        res.status = "suspicious";
+        res.rule_matched = "HEUR-USB-NAME";
+        res.threat_name = "Heuristic/USB.SuspiciousArtifact";
+        res.malware_name = "Heuristic/USB.SuspiciousArtifact";
+        res.family = "USBWorm";
+        res.risk_score = Math.max(res.risk_score || 0, 62);
+        res.indicators = [...(res.indicators || []), ...nameCheck.reasons];
+        res.remediation_status = "REVIEW_REQUIRED";
+        res.remediation_advice = "Suspicious filename commonly used by USB worms. Inspect or quarantine before opening.";
+      }
+
+      if (res.status !== "clean" && res.status !== "user_whitelisted") {
+        findings.push(res);
+        malwareResultsStore.unshift(res);
+        if (res.is_infected) {
+          pushIncident({
+            id: `inc-dev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            kind: "malware_detection",
+            severity: "critical",
+            risk_score: Math.max(92, Number(res.risk_score) || 95),
+            pid: 0,
+            ppid: 1,
+            process: path.basename(full),
+            cmdline: [full],
+            exe_path: full,
+            rule: res.rule_matched,
+            confidence: "high",
+            reason: `Connected device scanner (${deviceLabel}) detected ${res.malware_name || res.threat_name} in '${full}'.`,
+            ancestors: [],
+            ts: new Date().toISOString(),
+            resolved: false,
+            digest: res.sha256,
+            virus_name: res.malware_name,
+            virus_family: res.family,
+            flags: res.indicators || [],
+            factors: [{ name: "Device AV Engine Hit", impact: Number(res.risk_score) || 95, desc: res.rule_matched }],
+            movement_steps: [{ ts: Date.now(), event: "Device Scan Hit", detail: `${deviceLabel}: ${res.rule_matched}`, delta: 95 }],
+          });
+        }
+      }
+
+      const now = Date.now();
+      if (now - lastProgressEmit >= 250) {
+        lastProgressEmit = now;
+        broadcastSse("device-scan-progress", {
+          device_id: deviceId,
+          device_label: deviceLabel,
+          files_scanned: filesScanned,
+          infected_count: findings.filter((f) => f.is_infected).length,
+          suspicious_count: findings.filter((f) => f.status === "suspicious").length,
+          current_file: rel,
+        });
+      }
+    } catch {
+      skipped++;
+    }
   };
 
-  writeJson(path.join(jailDir, "report.json"), report);
-  recordAuditAction("SANDBOX_INSPECT", 0, samplePathOrName, `Inspected real file bytes in read-only jail ${jail_id}`);
-  return report;
+  if (stRoot.isFile()) {
+    inspectOneFile(resolvedRoot);
+  } else {
+    const walk = (dir: string, depth: number) => {
+      if (depth > maxDepth || filesScanned >= maxFiles) return;
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        skipped++;
+        return;
+      }
+      // Prioritize autorun.inf, hidden files, and high-risk extensions first on removable media
+      entries.sort((a, b) => {
+        const aPrio = a.name.toLowerCase() === "autorun.inf" ? -2 : a.name.startsWith(".") ? -1 : 0;
+        const bPrio = b.name.toLowerCase() === "autorun.inf" ? -2 : b.name.startsWith(".") ? -1 : 0;
+        return aPrio - bPrio || a.name.localeCompare(b.name);
+      });
+      for (const entry of entries) {
+        if (filesScanned >= maxFiles) break;
+        if (entry.isDirectory()) {
+          if (SKIP_DIRS.has(entry.name)) continue;
+          if (resolvedRoot === "/" && ["proc", "sys", "dev", "run", "usr", "lib", "lib64", "var"].includes(entry.name)) {
+            continue;
+          }
+          walk(path.join(dir, entry.name), depth + 1);
+        } else if (entry.isFile()) {
+          inspectOneFile(path.join(dir, entry.name));
+        }
+      }
+    };
+    walk(resolvedRoot, 0);
+  }
+
+  if (malwareResultsStore.length > 300) malwareResultsStore.length = 300;
+  writeJson(MALWARE_RESULTS_FILE, malwareResultsStore);
+
+  const duration_ms = Math.max(1, Date.now() - startMs);
+  const infected_count = findings.filter((f) => f.is_infected).length;
+  const suspicious_count = findings.filter((f) => f.status === "suspicious").length;
+  const clean_count = Math.max(0, filesScanned - findings.length);
+
+  const summary = {
+    id: `dscan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    device_id: deviceId,
+    device_label: deviceLabel,
+    mount_point: resolvedRoot,
+    ts: Date.now(),
+    duration_ms,
+    files_scanned: filesScanned,
+    skipped_count: skipped,
+    infected_count,
+    suspicious_count,
+    clean_count,
+    suspicious_names_count: suspiciousNames.length,
+    status: infected_count > 0 ? "infected" : suspicious_count > 0 ? "suspicious" : "clean",
+    findings,
+  };
+
+  deviceScanHistory.unshift(summary);
+  if (deviceScanHistory.length > 100) deviceScanHistory.length = 100;
+  writeJson(DEVICE_SCANS_FILE, deviceScanHistory);
+
+  recordAuditAction(
+    "DEVICE_AV_SCAN",
+    0,
+    resolvedRoot,
+    `Scanned device '${deviceLabel}' (${filesScanned} files: ${infected_count} infected, ${suspicious_count} suspicious in ${duration_ms}ms)`
+  );
+  broadcastSse("devices-updated", { scan_id: summary.id, device_id: deviceId });
+  return summary;
 }
 
 // -------------------------------------------------------------
@@ -2750,7 +3623,8 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
                     skipped++;
                     continue;
                   }
-                  const scanned = scanRealBytesForViruses(full, buf);
+                  const statKey = `${full}:${st.size}:${Math.floor(st.mtimeMs)}`;
+                  const scanned = scanRealBytesForViruses(full, buf, statKey);
                   dirResults.push(scanned);
                   if (scanned.is_infected) {
                     pushIncident({
@@ -2902,7 +3776,8 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
                 if (st.size === 0 || st.size > 4 * 1024 * 1024) continue;
                 const buf = safeReadBoundedFile(full, 4 * 1024 * 1024);
                 if (!buf) continue;
-                const scanned = scanRealBytesForViruses(full, buf);
+                const statKey = `${full}:${st.size}:${Math.floor(st.mtimeMs)}`;
+                const scanned = scanRealBytesForViruses(full, buf, statKey);
                 filesScanned++;
                 if (scanned.status !== "clean") {
                   scanFindings.push(scanned);
@@ -2962,17 +3837,42 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
       case "get_av_stats": {
         const quarantinedCount = malwareResultsStore.filter((m) => m.quarantined).length;
         return res.json({
-          engine_status: systemSettings.realtime_av_enabled ? "ARMED & LIVE (/PROC + BYTE SCANNER)" : "ON-DEMAND ONLY (REAL-TIME PAUSED)",
+          engine_status: systemSettings.realtime_av_enabled ? "ARMED · 8-LAYER ENTERPRISE ENGINE" : "ON-DEMAND · 8-LAYER ENGINE (REAL-TIME PAUSED)",
           engine_version: ENGINE_VERSION,
-          db_version: "2026.11.13",
+          db_version: SIGNATURE_DB_VERSION,
           signatures_loaded: VIRUS_SIGNATURES.length,
           files_scanned: filesScannedCount,
           threats_blocked: threatsBlockedCount,
           quarantined_count: quarantinedCount,
           quarantined_files: quarantinedCount,
+          cache_hits: fileScanCache.hits,
+          cache_misses: fileScanCache.misses,
+          cache_size: fileScanCache.size(),
+          dropped_by_storm: incidentEngine.droppedByStorm,
           last_update: "Live",
           auto_remediation_enabled: autoRemediationEnabled,
         });
+      }
+
+      case "get_kill_chain_summary": {
+        return res.json({
+          chains: correlateIncidentChain(incidentEngine.getAll()),
+          cache_hits: fileScanCache.hits,
+          cache_misses: fileScanCache.misses,
+          cache_size: fileScanCache.size(),
+          dropped_by_storm: incidentEngine.droppedByStorm,
+          open_incidents: incidentEngine.countOpen(),
+          total_incidents: incidentEngine.getAll().length,
+        });
+      }
+
+      case "clear_malware_results": {
+        const removed = malwareResultsStore.length;
+        malwareResultsStore.length = 0;
+        fileScanCache.clear();
+        writeJson(MALWARE_RESULTS_FILE, malwareResultsStore);
+        recordAuditAction("CLEAR_AV_HISTORY", 0, "av-engine", `Cleared ${removed} AV scan records`);
+        return res.json(removed);
       }
 
       case "list_user_whitelisted_apps": {
@@ -2988,6 +3888,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         };
         trustedAppsStore = trustedAppsStore.filter((a) => a.path !== entry.path);
         trustedAppsStore.push(entry);
+        fileScanCache.clear();
         writeJson(WHITELIST_FILE, trustedAppsStore);
 
         // Also update any matching malware scan result
@@ -3005,6 +3906,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
 
       case "remove_user_whitelisted_app": {
         trustedAppsStore = trustedAppsStore.filter((a) => a.path !== args.path);
+        fileScanCache.clear();
         writeJson(WHITELIST_FILE, trustedAppsStore);
         recordAuditAction("REMOVE_WHITELIST", 0, args.path, `Removed ${args.path} from Developer Safeguard whitelist`);
         return res.json(true);
@@ -3088,24 +3990,43 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
       }
 
       case "list_incidents": {
-        const limit = args.limit || 50;
-        const offset = args.offset || 0;
-        return res.json(incidentsStore.slice(offset, offset + limit));
+        const limit = Math.min(Math.max(1, Number(args.limit) || 50), 250);
+        const offset = Math.max(0, Number(args.offset) || 0);
+        return res.json(incidentEngine.getAll().slice(offset, offset + limit));
       }
 
       case "count_open": {
-        return res.json(incidentsStore.filter((i) => !i.resolved).length);
+        return res.json(incidentEngine.countOpen());
       }
 
       case "resolve_incident": {
-        const inc = incidentsStore.find((i) => i.id === args.id);
-        if (inc) {
-          inc.resolved = true;
+        if (incidentEngine.resolve(String(args.id || ""))) {
+          incidentsStore = incidentEngine.getAll();
           recomputeThreatsBlocked();
-          writeJson(INCIDENTS_FILE, incidentsStore);
+          flushIncidentsNow();
           broadcastSse("incident-resolved", { id: args.id });
         }
         return res.json(true);
+      }
+
+      case "resolve_all_incidents": {
+        const resolvedCount = incidentEngine.resolveAll();
+        incidentsStore = incidentEngine.getAll();
+        recomputeThreatsBlocked();
+        flushIncidentsNow();
+        broadcastSse("incidents-resolved-all", { resolved: resolvedCount });
+        return res.json(resolvedCount);
+      }
+
+      case "clear_incidents": {
+        const removed = incidentEngine.clear();
+        incidentsStore = incidentEngine.getAll();
+        alertedIncidentsKey.clear();
+        beaconHistory.clear();
+        recomputeThreatsBlocked();
+        flushIncidentsNow();
+        broadcastSse("incidents-cleared", { removed });
+        return res.json(removed);
       }
 
       case "export_markdown": {
@@ -3175,11 +4096,10 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
 
         const incId = args.incidentId || args.incident_id;
         if (incId) {
-          const inc = incidentsStore.find((i) => i.id === incId);
-          if (inc) {
-            inc.resolved = true;
+          if (incidentEngine.resolve(String(incId))) {
+            incidentsStore = incidentEngine.getAll();
             recomputeThreatsBlocked();
-            writeJson(INCIDENTS_FILE, incidentsStore);
+            flushIncidentsNow();
             broadcastSse("incident-resolved", { id: incId });
           }
         }
@@ -3242,61 +4162,86 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         return res.json(evaluateCommandDryRun(args, threatIntelFeed));
       }
 
-      case "list_sandbox_reports": {
-        return res.json(listSandboxReportsFromDisk());
+      case "list_connected_devices": {
+        return res.json(discoverConnectedDevices());
       }
 
-      case "launch_sandbox_jail": {
-        const targetPath = args.filePath || args.file_path || args.sampleName || args.sample_name;
-        if (!targetPath) {
-          return res.status(400).json({ error: "Specify a real file path or upload a file to inspect." });
+      case "list_usb_peripherals": {
+        return res.json(discoverUsbPeripherals());
+      }
+
+      case "list_device_scan_history": {
+        return res.json(deviceScanHistory);
+      }
+
+      case "scan_connected_device": {
+        const mountPath = String(args.mount_point || args.path || "").trim();
+        if (!mountPath) {
+          return res.status(400).json({ error: "No device mount point or directory path provided." });
         }
-        const buf = toBufferFromArg(args.content);
-        const report = inspectRealSandboxTarget(
-          targetPath,
-          args.isolationType || args.isolation_type || "ReadOnly-Byte-Jail",
-          args.networkConfinement || args.network_confinement || "OFFLINE",
-          buf || undefined
+        const deviceId = String(args.device_id || `custom-${mountPath.replace(/[^a-zA-Z0-9_-]/g, "_")}`);
+        const deviceLabel = String(args.device_label || path.basename(mountPath) || mountPath);
+        try {
+          const summary = deepScanDevicePath(deviceId, deviceLabel, mountPath, {
+            maxFiles: args.max_files,
+            maxDepth: args.max_depth,
+          });
+          return res.json(summary);
+        } catch (err: any) {
+          return res.status(400).json({ error: err?.message || "Device scan failed." });
+        }
+      }
+
+      case "scan_all_removable_devices": {
+        const allDevs = discoverConnectedDevices();
+        const targets = allDevs.filter(
+          (d) => d.mount_point && (d.removable || d.bus === "USB" || d.bus === "SD/MMC" || d.bus === "Thunderbolt")
         );
-        broadcastSse("sandbox-update", { reports: listSandboxReportsFromDisk() });
-        return res.json(report);
-      }
-
-      case "terminate_sandbox_jail": {
-        const jailDir = path.join(SANDBOX_DIR, args.jailId || "");
-        if (args.jailId && fs.existsSync(jailDir)) {
-          fs.rmSync(jailDir, { recursive: true, force: true });
-          recordAuditAction("TERMINATE_SANDBOX", 0, args.jailId, `Purged sandbox directory ${jailDir}`);
+        if (targets.length === 0) {
+          return res.json({
+            devices_scanned: 0,
+            total_files: 0,
+            total_infected: 0,
+            total_suspicious: 0,
+            summaries: [],
+          });
         }
-        return res.json(true);
-      }
-
-      case "send_target_to_sandbox": {
-        const item = malwareResultsStore.find((m) => m.id === args.id);
-        let bytes: Buffer | undefined = undefined;
-        if (item?.file_path && fs.existsSync(item.file_path)) {
-          bytes = safeReadBoundedFile(item.file_path, 16 * 1024 * 1024) ?? undefined;
-        } else if (item?.quarantine_path && fs.existsSync(item.quarantine_path)) {
+        const summaries: any[] = [];
+        for (const dev of targets) {
           try {
-            fs.chmodSync(item.quarantine_path, 0o400);
-            bytes = safeReadBoundedFile(item.quarantine_path, 16 * 1024 * 1024) ?? undefined;
-            fs.chmodSync(item.quarantine_path, 0o000);
+            summaries.push(deepScanDevicePath(dev.id, dev.label, dev.mount_point!));
           } catch {}
         }
-        if (!bytes) {
-          return res.status(400).json({ error: "Original file bytes unavailable on disk for sandbox inspection." });
+        return res.json({
+          devices_scanned: summaries.length,
+          total_files: summaries.reduce((a, s) => a + (s.files_scanned || 0), 0),
+          total_infected: summaries.reduce((a, s) => a + (s.infected_count || 0), 0),
+          total_suspicious: summaries.reduce((a, s) => a + (s.suspicious_count || 0), 0),
+          summaries,
+        });
+      }
+
+      case "eject_or_unmount_device": {
+        const mp = String(args.mount_point || "").trim();
+        if (!mp || isProtectedSystemMount(mp)) {
+          return res.status(400).json({ error: "Refusing to unmount a protected system filesystem." });
         }
-        const report = inspectRealSandboxTarget(
-          item ? item.file_path : `target-${args.id}`,
-          "ReadOnly-Byte-Jail",
-          "OFFLINE",
-          bytes
-        );
-        if (item) {
-          item.sandbox_jail_id = report.jail_id;
-          writeJson(MALWARE_RESULTS_FILE, malwareResultsStore);
+        const devs = discoverConnectedDevices();
+        const targetDev = devs.find((d) => d.mount_point === mp);
+        if (!targetDev || (!targetDev.removable && targetDev.bus !== "USB" && targetDev.bus !== "SD/MMC")) {
+          return res.status(400).json({ error: "Only removable/USB drives can be safely ejected." });
         }
-        return res.json({ jail_id: report.jail_id, message: `Isolated into sandbox jail ${report.jail_id}` });
+        if (process.platform === "linux") {
+          try {
+            execSync(`umount ${JSON.stringify(mp)}`, { stdio: "pipe", timeout: 5000 });
+            recordAuditAction("EJECT_DEVICE", 0, mp, `Safely unmounted removable device '${targetDev.label}'`);
+            broadcastSse("devices-updated", { ejected: mp });
+            return res.json({ success: true, message: `Safely unmounted ${mp}` });
+          } catch (err: any) {
+            return res.status(500).json({ error: `Unmount failed (requires privileges or device busy): ${err?.message || ""}` });
+          }
+        }
+        return res.status(400).json({ error: `Safe eject via console is only available on Linux hosts.` });
       }
 
       case "get_ioc_stats": {
@@ -3347,6 +4292,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         };
         customThreatIntelFeed = customThreatIntelFeed.filter((e) => !(e.ioc.toLowerCase() === rawIoc && e.kind === kind));
         customThreatIntelFeed.unshift(entry);
+        fileScanCache.clear();
         writeJson(CUSTOM_IOCS_FILE, customThreatIntelFeed);
         syncCombinedThreatFeed();
         recordAuditAction("ADD_CUSTOM_IOC", 0, rawIoc, `Added custom ${kind.toUpperCase()} threat indicator (${threatType})`);
@@ -3358,6 +4304,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         const before = customThreatIntelFeed.length;
         customThreatIntelFeed = customThreatIntelFeed.filter((e) => e.ioc.toLowerCase() !== iocVal);
         if (customThreatIntelFeed.length !== before) {
+          fileScanCache.clear();
           writeJson(CUSTOM_IOCS_FILE, customThreatIntelFeed);
           syncCombinedThreatFeed();
           recordAuditAction("REMOVE_CUSTOM_IOC", 0, iocVal, "Removed custom threat indicator");
@@ -3563,6 +4510,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
             older_than_ms: args.older_than_ms,
             clean_temp_files: args.clean_temp_files,
             clean_sandbox: args.clean_sandbox,
+            clean_pcap: args.clean_pcap,
             max_debug_entries: args.max_debug_entries,
           })
         );
@@ -3573,14 +4521,26 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
       }
 
       case "update_system_settings": {
+        const channelRaw = String(args.auto_update_channel ?? systemSettings.auto_update_channel ?? "stable").toLowerCase();
+        const channel: UpdateChannel =
+          channelRaw === "lts" || channelRaw === "canary" ? channelRaw : "stable";
+        const intervalHours = Math.max(
+          1,
+          Math.min(168, Number(args.auto_update_interval_hours ?? systemSettings.auto_update_interval_hours ?? 6) || 6)
+        );
         const next = {
           process_inspection_enabled: args.process_inspection_enabled ?? systemSettings.process_inspection_enabled,
           active_kill_enabled: args.active_kill_enabled ?? systemSettings.active_kill_enabled,
           net_admin_enabled: args.net_admin_enabled ?? systemSettings.net_admin_enabled,
           tamper_proof_audit: args.tamper_proof_audit ?? systemSettings.tamper_proof_audit,
           auto_update_enabled: args.auto_update_enabled ?? systemSettings.auto_update_enabled,
+          auto_apply_updates: args.auto_apply_updates ?? systemSettings.auto_apply_updates ?? false,
+          auto_update_channel: channel,
+          auto_update_interval_hours: intervalHours,
           realtime_av_enabled: args.realtime_av_enabled ?? systemSettings.realtime_av_enabled,
           auto_remediation_enabled: args.auto_remediation_enabled ?? systemSettings.auto_remediation_enabled,
+          desktop_notifications_enabled:
+            args.desktop_notifications_enabled ?? systemSettings.desktop_notifications_enabled ?? true,
         };
         systemSettings = next;
         autoUpdateEnabled = next.auto_update_enabled;
@@ -3588,11 +4548,14 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         netDefenseConfig.ids_enabled = next.net_admin_enabled;
         writeJson(SYSTEM_SETTINGS_FILE, systemSettings);
         writeJson(NET_CONFIG_FILE, netDefenseConfig);
+        rescheduleAutoUpdateTimer();
+        broadcastSse("settings-updated", systemSettings);
+        emitUpdateState();
         recordAuditAction(
           "SETTINGS_UPDATE",
           process.pid,
           "system-settings",
-          `Updated kernel/AV policies (inspect:${next.process_inspection_enabled}, kill:${next.active_kill_enabled}, net:${next.net_admin_enabled}, av:${next.realtime_av_enabled})`
+          `Updated policies (inspect:${next.process_inspection_enabled}, kill:${next.active_kill_enabled}, net:${next.net_admin_enabled}, av:${next.realtime_av_enabled}, auditHash:${next.tamper_proof_audit}, autoUpd:${next.auto_update_enabled}/${channel}/${intervalHours}h)`
         );
         return res.json(systemSettings);
       }
@@ -3602,34 +4565,88 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
         return res.json({
           app_version: APP_VERSION,
           engine_version: ENGINE_VERSION,
+          signature_db_version: SIGNATURE_DB_VERSION,
           transport: "HTTP + SSE IPC",
           platform: os.platform(),
           arch: os.arch(),
           hostname: os.hostname(),
           data_dir: DATA_DIR,
           quarantine_dir: QUARANTINE_DIR,
-          audit_hash_algo: "SHA-256",
+          audit_hash_algo: systemSettings.tamper_proof_audit ? "SHA-256" : "DISABLED",
           go_bridge_connected: Boolean(goCheck?.ok),
         });
       }
 
-      case "check_update": {
+      case "get_version_policy": {
+        return res.json(VERSION_POLICY);
+      }
+
+      case "get_beta_sensors_status": {
         return res.json({
+          stage: "beta",
+          kernel_sensor: probeBetaKernelSensor(path.join(process.cwd(), "ebpf", "aegis_sensor.bpf.o")),
+          rule_packs: {
+            dir: RULES_DIR,
+            files_loaded: activeRulePack.files_loaded,
+            total_rules: activeRulePack.rules.length,
+            yara_rules: activeRulePack.yara_count,
+            sigma_rules: activeRulePack.sigma_count,
+            last_reloaded_ts: lastRuleReloadTs,
+            rules: activeRulePack.rules.map((r) => ({
+              id: r.id,
+              name: r.name,
+              kind: r.kind,
+              severity: r.severity,
+              mitre: r.mitre || null,
+            })),
+          },
+        });
+      }
+
+      case "reload_rule_packs": {
+        activeRulePack = loadRulePacksFromDir(RULES_DIR);
+        lastRuleReloadTs = Date.now();
+        return res.json({
+          ok: true,
+          files_loaded: activeRulePack.files_loaded,
+          total_rules: activeRulePack.rules.length,
+          yara_rules: activeRulePack.yara_count,
+          sigma_rules: activeRulePack.sigma_count,
+          last_reloaded_ts: lastRuleReloadTs,
+        });
+      }
+
+      case "get_update_state": {
+        return res.json({
+          ...updateState,
           current_version: APP_VERSION,
           engine_version: ENGINE_VERSION,
-          latest_version: APP_VERSION,
-          update_available: false,
-          release_url: "https://github.com/SepJs/aegis-guard/releases",
-          release_notes: "Live Linux /proc, Go packet bridge, & real-time AV engine active.",
+          signature_db_version: SIGNATURE_DB_VERSION,
           auto_update_enabled: autoUpdateEnabled,
+          auto_apply_updates: Boolean(systemSettings.auto_apply_updates),
+          channel: systemSettings.auto_update_channel || "stable",
+          check_interval_hours: systemSettings.auto_update_interval_hours || 6,
         });
+      }
+
+      case "check_update": {
+        const info = await checkForAppUpdate(Boolean(args.force));
+        return res.json(info);
       }
 
       case "set_auto_update": {
         autoUpdateEnabled = !!args.enabled;
         systemSettings.auto_update_enabled = autoUpdateEnabled;
         writeJson(SYSTEM_SETTINGS_FILE, systemSettings);
+        rescheduleAutoUpdateTimer();
+        broadcastSse("settings-updated", systemSettings);
+        emitUpdateState();
         return res.json(autoUpdateEnabled);
+      }
+
+      case "download_and_verify_update": {
+        const resDl = await downloadAndVerifyUpdate();
+        return res.json(resDl);
       }
 
       case "apply_update": {
@@ -3638,6 +4655,7 @@ app.post("/api/ipc", async (req: Request, res: Response) => {
           status: "applied",
           app_version: APP_VERSION,
           engine_version: ENGINE_VERSION,
+          signature_db_version: SIGNATURE_DB_VERSION,
           message: "Threat intel feeds and signature database reloaded from disk.",
         });
       }

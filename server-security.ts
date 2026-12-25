@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import fs from "fs";
 import net from "net";
 import path from "path";
 import { domainToUnicode } from "url";
@@ -217,6 +218,101 @@ export const VIRUS_SIGNATURES: VirusSignature[] = [
   makeSig("AV-031", "Shell/Backdoor.SocatExec", "Backdoor", "ReverseShell", "CRITICAL", ["socat exec:", "'/bin/sh'"], "Socat remote process command execution tunnel.", "AV-SIG-031", "Linux/Unix", "T1059.004"),
   makeSig("AV-032", "Python/Backdoor.Dup2Shell", "Backdoor", "ReverseShell", "CRITICAL", ["os.dup2(s.", "fileno(),0)"], "Python direct socket descriptor duplication shell.", "AV-SIG-032", "Cross-Platform", "T1059.006"),
   makeSig("AV-033", "Linux/Container.EscapeCgroup", "Exploit", "ContainerEscape", "CRITICAL", ["notify_on_re", "lease && echo"], "Cgroup v1 release_agent container host escape primitive.", "AV-SIG-033", "Linux/Container", "T1611"),
+  // USB / Removable Media Worms & Autorun Exploits
+  makeSig("AV-034", "Win32/Worm.AutorunExec", "USBWorm", "AutoRun", "HIGH", ["shellexec", "ute="], "Removable drive AutoRun.inf shell execution hijack.", "AV-SIG-034", "Windows/USB", "T1091"),
+  makeSig("AV-035", "Win32/Worm.ConfickerAutorun", "USBWorm", "AutoRun", "CRITICAL", ["RECYCLER\\", "S-1-5-21-"], "USB worm hiding executable inside hidden RECYCLER directory.", "AV-SIG-035", "Windows/USB", "T1091"),
+  makeSig("AV-036", "Win32/Worm.UsbShortcutVbs", "USBWorm", "AutoRun", "HIGH", ["WScript.Shell", ".CreateShortcut("], "USB shortcut-replacement worm generating malicious .lnk traps.", "AV-SIG-036", "Windows/USB", "T1091"),
+  makeSig("AV-037", "Win32/Worm.SalityInfector", "USBWorm", "FileInfector", "CRITICAL", ["autorun.inf", "open=."], "Removable media autorun hidden-dot executable launcher.", "AV-SIG-037", "Windows/USB", "T1091"),
+  makeSig("AV-038", "Cross/BadUSB.RubberDucky", "BadUSB", "HIDInjection", "HIGH", ["GUI r\n", "STRING powershell"], "BadUSB / Flipper Zero HID keystroke injection PowerShell dropper.", "AV-SIG-038", "Windows/USB", "T1200"),
+  makeSig("AV-039", "Cross/BadUSB.LinuxTerminal", "BadUSB", "HIDInjection", "HIGH", ["CTRL-ALT t\n", "STRING curl"], "BadUSB HID keystroke script launching remote curl payload.", "AV-SIG-039", "Linux/USB", "T1200"),
+  makeSig("AV-040", "Win32/Dropper.HtaMshta", "Loader", "Dropper", "HIGH", ["mshta.exe ", "http://"], "HTML Application remote payload execution via mshta LOLBin.", "AV-SIG-040", "Windows", "T1218.005"),
+  makeSig("AV-041", "Win32/Dropper.Rundll32Js", "Loader", "Dropper", "HIGH", ["rundll32", "javascript:\"\\.."], "Rundll32 Scriptlet/JScript memory execution LOLBin.", "AV-SIG-041", "Windows", "T1218.011"),
+  makeSig("AV-042", "Linux/Dropper.DesktopExec", "USBWorm", "AutoRun", "HIGH", ["Exec=sh -c ", "curl "], "Malicious freedesktop .desktop launcher running remote shell.", "AV-SIG-042", "Linux/USB", "T1091"),
+  // Modern Ransomware & Wipers
+  makeSig("AV-043", "Win32/Ransom.WannaCry", "Ransomware", "Ransomware", "CRITICAL", ["iuqerfsodp9ifjaposdfjhgosurijfaewrwergwea", ".com"], "WannaCry MS17-010 ransomware worm killswitch domain marker.", "AV-SIG-043", "Windows", "T1486"),
+  makeSig("AV-044", "Cross/Ransom.BlackCatALPHV", "Ransomware", "Ransomware", "CRITICAL", ["RECOVER-", "FILES.txt"], "BlackCat/ALPHV Rust ransomware extortion note marker.", "AV-SIG-044", "Cross-Platform", "T1486"),
+  makeSig("AV-045", "Cross/Ransom.Akira", "Ransomware", "Ransomware", "CRITICAL", ["akira_readme", ".txt"], "Akira enterprise Windows/ESXi ransomware note signature.", "AV-SIG-045", "Windows/ESXi", "T1486"),
+  makeSig("AV-046", "Win32/Ransom.Cl0p", "Ransomware", "Ransomware", "CRITICAL", ["Cl0pReadMe", ".txt"], "Cl0p extortion ransomware deployment artifact.", "AV-SIG-046", "Windows", "T1486"),
+  makeSig("AV-047", "Win32/Ransom.Ryuk", "Ransomware", "Ransomware", "CRITICAL", ["RyukReadMe", ".txt"], "Ryuk targeted enterprise ransomware note marker.", "AV-SIG-047", "Windows", "T1486"),
+  makeSig("AV-048", "Cross/Ransom.Babuk", "Ransomware", "Ransomware", "CRITICAL", ["How To Restore ", "Your Files.txt"], "Babuk cross-platform ransomware extortion marker.", "AV-SIG-048", "Windows/ESXi", "T1486"),
+  makeSig("AV-049", "Win32/Ransom.Sodinokibi", "Ransomware", "Ransomware", "CRITICAL", ["sodinokibi", "decryptor"], "REvil/Sodinokibi ransomware payload identifier.", "AV-SIG-049", "Windows", "T1486"),
+  makeSig("AV-050", "Linux/Wiper.HermeticDisk", "Wiper", "Destructive", "CRITICAL", ["dd if=/dev/zero of=/dev/", "sd"], "Direct raw block-device wipe attempting permanent destruction.", "AV-SIG-050", "Linux", "T1561.002"),
+  makeSig("AV-051", "Win32/Ransom.ShadowDelete", "Ransomware", "RecoveryInhibit", "CRITICAL", ["vssadmin delete ", "shadows /all"], "Shadow volume backup destruction used prior to encryption.", "AV-SIG-051", "Windows", "T1490"),
+  // InfoStealers, RATs & Crypto Clippers
+  makeSig("AV-052", "Win32/Stealer.RedLine", "InfoStealer", "CredentialAccess", "CRITICAL", ["RedLine.Main", "Endpoint"], "RedLine Stealer credential and crypto-wallet harvester.", "AV-SIG-052", "Windows", "T1555"),
+  makeSig("AV-053", "Win32/Stealer.LummaC2", "InfoStealer", "CredentialAccess", "CRITICAL", ["lumma_c2", "stealer"], "LummaC2 info-stealer telemetry & browser theft marker.", "AV-SIG-053", "Windows", "T1555"),
+  makeSig("AV-054", "Win32/Stealer.Vidar", "InfoStealer", "CredentialAccess", "CRITICAL", ["nkbihfbeogaeaoehlefnkodbefgpgknn", "Local Extension Settings"], "Browser MetaMask crypto wallet extension theft path.", "AV-SIG-054", "Cross-Platform", "T1555.003"),
+  makeSig("AV-055", "Win32/RAT.AsyncRAT", "Backdoor", "RAT", "CRITICAL", ["AsyncClient", "AntiProcess"], "AsyncRAT .NET remote administration trojan client marker.", "AV-SIG-055", "Windows", "T1219"),
+  makeSig("AV-056", "Win32/Stealer.BrowserCreds", "InfoStealer", "CredentialAccess", "HIGH", ["Chrome\\User Data\\Default\\", "Login Data"], "Direct targeting of Chromium saved password vault database.", "AV-SIG-056", "Windows", "T1555.003"),
+  makeSig("AV-057", "macOS/Stealer.KeychainDump", "InfoStealer", "CredentialAccess", "CRITICAL", ["security dump-keychain", " -d"], "macOS Keychain decrypted password dump invocation.", "AV-SIG-057", "macOS", "T1555.001"),
+  // C2 Frameworks, Loaders & Botnets
+  makeSig("AV-058", "Cross/C2.HavocDemon", "Backdoor", "C2Implant", "CRITICAL", ["DemonInit", "BeaconAgent"], "Havoc C2 Demon post-exploitation implant signature.", "AV-SIG-058", "Windows/Cross", "T1071"),
+  makeSig("AV-059", "Cross/C2.CobaltBeacon", "Backdoor", "C2Implant", "CRITICAL", ["%c%c%c%c%c%c%c%c%cMSSE-", "server"], "Cobalt Strike Beacon named-pipe staging signature.", "AV-SIG-059", "Windows", "T1071.001"),
+  makeSig("AV-060", "Cross/C2.LigoloTunnel", "Backdoor", "C2Tunnel", "HIGH", ["ligolo-ng/", "agent"], "Ligolo-ng reverse tunneling pivot agent symbol.", "AV-SIG-060", "Cross-Platform", "T1572"),
+  makeSig("AV-061", "Linux/Botnet.Gafgyt", "Botnet", "Botnet", "HIGH", ["BOGOMIPS", "PING\nPONG"], "Gafgyt/Bashlite IoT DDoS botnet command protocol.", "AV-SIG-061", "Linux/IoT", "T1498"),
+  makeSig("AV-062", "Linux/Botnet.MoziDHT", "Botnet", "Botnet", "HIGH", ["mozi.m", "killall -9"], "Mozi peer-to-peer DHT IoT botnet dropper script.", "AV-SIG-062", "Linux/IoT", "T1583"),
+  makeSig("AV-063", "Linux/Rootkit.EBPFStealth", "Rootkit", "Rootkit", "CRITICAL", ["bpf_override_", "return("], "eBPF syscall hijack primitive commonly abused by stealth rootkits.", "AV-SIG-063", "Linux Kernel", "T1014"),
+  // WebShells, Office Macros & Script Droppers
+  makeSig("AV-064", "PHP/Webshell.ChinaChopper", "WebShell", "WebShell", "CRITICAL", ["<?php @eval(", "$_POST["], "China Chopper compact one-liner PHP webshell backdoor.", "AV-SIG-064", "Web/Linux", "T1505.003"),
+  makeSig("AV-065", "PHP/Webshell.B374K", "WebShell", "WebShell", "HIGH", ["b374k ", "shell"], "B374K PHP remote file manager and command webshell.", "AV-SIG-065", "Web/Linux", "T1505.003"),
+  makeSig("AV-066", "Office/Macro.AutoOpenDrop", "Macro", "MacroMalware", "CRITICAL", ["URLDownload", "ToFileA"], "Office VBA macro native API remote payload downloader.", "AV-SIG-066", "Windows/Office", "T1566.001"),
+  makeSig("AV-067", "Win32/Dropper.CertutilFetch", "Loader", "Dropper", "HIGH", ["certutil -urlcache", " -split -f"], "Windows Certutil LOLBin remote executable download.", "AV-SIG-067", "Windows", "T1105"),
+  makeSig("AV-068", "Win32/Dropper.PowerShellIEX", "Script", "Dropper", "HIGH", ["IEX(New-Object ", "Net.WebClient)"], "PowerShell in-memory download-and-execute cradle.", "AV-SIG-068", "Windows", "T1059.001"),
+  makeSig("AV-069", "Linux/Exploit.DirtyPipe", "Exploit", "PrivilegeEscalation", "CRITICAL", ["PIPE_BUF_FLAG_", "CAN_MERGE"], "DirtyPipe CVE-2022-0847 kernel privilege escalation primitive.", "AV-SIG-069", "Linux Kernel", "T1068"),
+  // Enterprise Server, Linux Rootkit & Backdoor Implants (AV-070..AV-084)
+  makeSig("AV-070", "Linux/Backdoor.EburySSH", "Rootkit", "SSHBackdoor", "CRITICAL", ["ebury_", "ssh_hook"], "Ebury OpenSSH credential-stealing & backdoor implant marker.", "AV-SIG-070", "Linux Server", "T1556.004"),
+  makeSig("AV-071", "Linux/Rootkit.Symbiote", "Rootkit", "Rootkit", "CRITICAL", ["javautil.so", "/etc/ld.so.preload"], "Symbiote eBPF/LD_PRELOAD stealth library rootkit.", "AV-SIG-071", "Linux Server", "T1014"),
+  makeSig("AV-072", "Linux/Backdoor.XZUtils", "Exploit", "SupplyChain", "CRITICAL", ["_get_cpuid", "is_arch_extension_supported"], "XZ Utils CVE-2024-3094 OpenSSH backdoor hook symbol pair.", "AV-SIG-072", "Linux Server", "T1195.002"),
+  makeSig("AV-073", "Linux/Rootkit.KoviD", "Rootkit", "Rootkit", "CRITICAL", ["kovid_proc", "hide_pid"], "KoviD modern Linux kernel stealth rootkit identifier.", "AV-SIG-073", "Linux Kernel", "T1014"),
+  makeSig("AV-074", "Linux/Rootkit.Azazel", "Rootkit", "Rootkit", "CRITICAL", ["azazel_", "ld_preload"], "Azazel userland LD_PRELOAD stealth rootkit library.", "AV-SIG-074", "Linux Server", "T1574.006"),
+  makeSig("AV-075", "Linux/Rootkit.Umbreon", "Rootkit", "Rootkit", "CRITICAL", ["umbreon.", "libc.so"], "Umbreon Linux userland rootkit hooking libc calls.", "AV-SIG-075", "Linux Server", "T1014"),
+  makeSig("AV-076", "Linux/Miner.Perfctl", "CoinMiner", "CoinMiner", "CRITICAL", ["perfctl_", "libgcwrap.so"], "Perfctl evasive enterprise Linux server cryptojacker.", "AV-SIG-076", "Linux Server", "T1496"),
+  makeSig("AV-077", "Linux/Miner.WatchBog", "CoinMiner", "CoinMiner", "HIGH", ["watchbog", "pastebin.com/raw"], "WatchBog Linux server cryptomining worm loader.", "AV-SIG-077", "Linux Server", "T1496"),
+  makeSig("AV-078", "Linux/Backdoor.Gsocket", "Backdoor", "C2Tunnel", "HIGH", ["gs-netcat ", "-s "], "Global Socket encrypted covert NAT-bypass backdoor.", "AV-SIG-078", "Linux/Cross", "T1572"),
+  makeSig("AV-079", "Cross/Botnet.BotenaGo", "Botnet", "Botnet", "CRITICAL", ["BotenaGo/", "exploit_"], "BotenaGo multi-exploit Go botnet server scanner.", "AV-SIG-079", "Linux/IoT", "T1583"),
+  makeSig("AV-080", "Linux/Rootkit.LdPreloadDrop", "Rootkit", "PreloadHijack", "CRITICAL", [">> /etc/ld.", "so.preload"], "Direct append to /etc/ld.so.preload for global syscall hijack.", "AV-SIG-080", "Linux Server", "T1574.006"),
+  makeSig("AV-081", "Linux/Stealer.SSHKeyDump", "InfoStealer", "CredentialAccess", "HIGH", ["/.ssh/id_rsa", " >> "], "Unauthorized harvesting/staging of SSH private keys.", "AV-SIG-081", "Linux Server", "T1552.004"),
+  makeSig("AV-082", "Linux/Persist.CronCurl", "Loader", "Persistence", "HIGH", ["crontab -l", "| crontab -"], "Programmatic crontab persistence injection pattern.", "AV-SIG-082", "Linux Server", "T1053.003"),
+  makeSig("AV-083", "Linux/Stealer.PAMHijack", "Rootkit", "CredentialAccess", "CRITICAL", ["pam_unix.so", "log_password"], "Trojanized Linux PAM authentication credential logger.", "AV-SIG-083", "Linux Server", "T1556.003"),
+  makeSig("AV-084", "Linux/Trojan.ShellHistoryWipe", "Trojan", "DefenseEvasion", "HIGH", ["HISTFILE=/dev/null", "history -c"], "Anti-forensic shell history suppression and wiping.", "AV-SIG-084", "Linux Server", "T1070.003"),
+  // Hypervisor, ESXi & Enterprise Ransomware / Wipers (AV-085..AV-096)
+  makeSig("AV-085", "ESXi/Ransom.ESXiArgs", "Ransomware", "Ransomware", "CRITICAL", ["ESXiArgs", "How to Restore"], "ESXiArgs VMware hypervisor OpenSLP ransomware marker.", "AV-SIG-085", "ESXi/Linux", "T1486"),
+  makeSig("AV-086", "ESXi/Ransom.KillVMs", "Ransomware", "Ransomware", "CRITICAL", ["esxcli vm process ", "kill --type=force"], "Forced ESXi VM shutdown preceding VMDK encryption.", "AV-SIG-086", "ESXi", "T1489"),
+  makeSig("AV-087", "Cross/Ransom.BlackBasta", "Ransomware", "Ransomware", "CRITICAL", ["readme.txt", ".basta"], "BlackBasta enterprise Windows/ESXi ransomware marker.", "AV-SIG-087", "Windows/ESXi", "T1486"),
+  makeSig("AV-088", "Cross/Ransom.HelloKitty", "Ransomware", "Ransomware", "CRITICAL", ["HelloKitty", "read_me_lkdtt"], "HelloKitty Linux/ESXi hypervisor ransomware artifact.", "AV-SIG-088", "Linux/ESXi", "T1486"),
+  makeSig("AV-089", "Cross/Ransom.RansomHub", "Ransomware", "Ransomware", "CRITICAL", ["RANSOMHUB", "README_"], "RansomHub RaaS cross-platform extortion payload.", "AV-SIG-089", "Windows/Linux/ESXi", "T1486"),
+  makeSig("AV-090", "Cross/Ransom.Qilin", "Ransomware", "Ransomware", "CRITICAL", ["README-RECOVER-", "QILIN"], "Qilin/Agenda Rust & Go enterprise ransomware note.", "AV-SIG-090", "Windows/ESXi", "T1486"),
+  makeSig("AV-091", "Win32/Ransom.Play", "Ransomware", "Ransomware", "CRITICAL", ["ReadMe.txt", ".PLAY"], "Play enterprise ransomware extortion marker.", "AV-SIG-091", "Windows", "T1486"),
+  makeSig("AV-092", "Win32/Ransom.Medusa", "Ransomware", "Ransomware", "CRITICAL", ["!!!READ_ME_", "MEDUSA!!!"], "Medusa ransomware extortion note signature.", "AV-SIG-092", "Windows", "T1486"),
+  makeSig("AV-093", "Win32/Wiper.HermeticWiper", "Wiper", "Destructive", "CRITICAL", ["EPMNTDRV", "\\PhysicalDrive"], "HermeticWiper raw disk MBR/partition destruction driver.", "AV-SIG-093", "Windows", "T1561.002"),
+  makeSig("AV-094", "Win32/Wiper.CaddyWiper", "Wiper", "Destructive", "CRITICAL", ["DsRoleGetPrimary", "DomainInformation"], "CaddyWiper domain-aware destructive wiper marker.", "AV-SIG-094", "Windows", "T1561"),
+  makeSig("AV-095", "Linux/Ransom.RoyalESXi", "Ransomware", "Ransomware", "CRITICAL", [".royal_w", "README"], "Royal targeted ESXi/Linux ransomware artifact.", "AV-SIG-095", "Linux/ESXi", "T1486"),
+  makeSig("AV-096", "Win32/Ransom.Phobos", "Ransomware", "Ransomware", "CRITICAL", ["info.hta", ".phobos"], "Phobos ransomware recovery ransom note artifact.", "AV-SIG-096", "Windows", "T1486"),
+  // Container, Kubernetes & Cloud Datacenter Attacks (AV-097..AV-105)
+  makeSig("AV-097", "Cloud/K8s.SecretDump", "InfoStealer", "CredentialAccess", "CRITICAL", ["kubectl get secrets", "--all-namespaces"], "Bulk Kubernetes cluster secret exfiltration command.", "AV-SIG-097", "Kubernetes", "T1552.007"),
+  makeSig("AV-098", "Cloud/K8s.EtcdDump", "InfoStealer", "CredentialAccess", "CRITICAL", ["etcdctl get", "/registry/secrets"], "Direct etcd database Kubernetes secrets extraction.", "AV-SIG-098", "Kubernetes", "T1552.007"),
+  makeSig("AV-099", "Cloud/Docker.SockAbuse", "Exploit", "ContainerEscape", "CRITICAL", ["/var/run/docker.sock", "containers/create"], "Docker daemon socket abuse for privileged host escape.", "AV-SIG-099", "Container/Linux", "T1611"),
+  makeSig("AV-100", "Cloud/Container.NsenterEscape", "Exploit", "ContainerEscape", "CRITICAL", ["nsenter --target 1", "--mount --uts"], "Container namespace escape attaching directly to host PID 1.", "AV-SIG-100", "Container/Linux", "T1611"),
+  makeSig("AV-101", "Cloud/AWS.IMDSCredTheft", "InfoStealer", "CredentialAccess", "CRITICAL", ["169.254.169.254/latest/meta-data/", "iam/security-credentials"], "AWS EC2 IMDS IAM temporary credential harvesting.", "AV-SIG-101", "Cloud/Linux", "T1552.005"),
+  makeSig("AV-102", "Cloud/GCP.MetadataToken", "InfoStealer", "CredentialAccess", "CRITICAL", ["metadata.google.internal/computeMetadata/", "service-accounts/default/token"], "GCP instance metadata OAuth access token theft.", "AV-SIG-102", "Cloud/Linux", "T1552.005"),
+  makeSig("AV-103", "Cloud/Exfil.RcloneCopy", "InfoStealer", "Exfiltration", "HIGH", ["rclone copy ", "--transfers"], "Rclone automated bulk cloud data exfiltration tool.", "AV-SIG-103", "Cross-Platform", "T1567.002"),
+  makeSig("AV-104", "Cloud/K8s.ServiceAccountJWT", "InfoStealer", "CredentialAccess", "HIGH", ["/var/run/secrets/kubernetes.io/", "serviceaccount/token"], "Kubernetes pod service-account JWT credential access.", "AV-SIG-104", "Kubernetes", "T1552.007"),
+  makeSig("AV-105", "Cloud/Terraform.StateLoot", "InfoStealer", "CredentialAccess", "HIGH", ["terraform.tfstate", "access_key"], "Extraction of plaintext secrets from Terraform state files.", "AV-SIG-105", "Cloud/DevOps", "T1552.001"),
+  // Active Directory, Modern C2 & Enterprise Web Exploits (AV-106..AV-119)
+  makeSig("AV-106", "Win32/Cred.RubeusKerberoast", "InfoStealer", "CredentialAccess", "CRITICAL", ["Rubeus.exe ", "kerberoast"], "Rubeus Active Directory Kerberoasting ticket theft.", "AV-SIG-106", "Windows/AD", "T1558.003"),
+  makeSig("AV-107", "Win32/Recon.SharpHound", "InfoStealer", "Discovery", "HIGH", ["SharpHound", "CollectionMethod"], "BloodHound AD attack-graph collector binary marker.", "AV-SIG-107", "Windows/AD", "T1087.002"),
+  makeSig("AV-108", "Cross/Cred.LaZagne", "InfoStealer", "CredentialAccess", "CRITICAL", ["laZagne", "all -oN"], "LaZagne multi-application password recovery trojan.", "AV-SIG-108", "Cross-Platform", "T1555"),
+  makeSig("AV-109", "Cross/C2.BruteRatel", "Backdoor", "C2Implant", "CRITICAL", ["BRc4", "badger_"], "Brute Ratel C4 enterprise red-team implant marker.", "AV-SIG-109", "Windows/Linux", "T1071"),
+  makeSig("AV-110", "Cross/C2.MythicAgent", "Backdoor", "C2Implant", "CRITICAL", ["mythic_rpc", "payload_uuid"], "Mythic collaborative C2 agent RPC marker.", "AV-SIG-110", "Cross-Platform", "T1071"),
+  makeSig("AV-111", "Cross/Tunnel.FrpClient", "Backdoor", "C2Tunnel", "HIGH", ["frpc.ini", "server_addr"], "FRP reverse proxy client used for covert pivoting.", "AV-SIG-111", "Cross-Platform", "T1572"),
+  makeSig("AV-112", "Java/Exploit.Log4Shell", "Exploit", "RemoteCodeExec", "CRITICAL", ["${jndi:ldap://", "}"], "Log4Shell CVE-2021-44228 JNDI remote classloading exploit.", "AV-SIG-112", "Java/Server", "T1190"),
+  makeSig("AV-113", "Java/Exploit.Log4ShellLDAPS", "Exploit", "RemoteCodeExec", "CRITICAL", ["${jndi:rmi://", "}"], "Log4Shell CVE-2021-44228 RMI remote exploit vector.", "AV-SIG-113", "Java/Server", "T1190"),
+  makeSig("AV-114", "Java/Webshell.Godzilla", "WebShell", "WebShell", "CRITICAL", ["javax.crypto.Cipher", "getInstance(\"AES\")"], "Godzilla AES-encrypted Java/JSP server webshell.", "AV-SIG-114", "Java/Web", "T1505.003"),
+  makeSig("AV-115", "JSP/Webshell.RuntimeExec", "WebShell", "WebShell", "CRITICAL", ["Runtime.getRuntime().exec(", "request.getParameter("], "JSP direct request-parameter command execution webshell.", "AV-SIG-115", "Java/Web", "T1505.003"),
+  makeSig("AV-116", "ASPX/Webshell.ProcessStart", "WebShell", "WebShell", "CRITICAL", ["Process.Start(", "Request[\"cmd\"]"], "ASP.NET webshell remote OS command execution backdoor.", "AV-SIG-116", "Windows/IIS", "T1505.003"),
+  makeSig("AV-117", "PHP/Webshell.Weevely", "WebShell", "WebShell", "HIGH", ["str_replace(\"", "create_function("], "Weevely stealth polymorphic PHP webshell loader.", "AV-SIG-117", "Web/Linux", "T1505.003"),
+  makeSig("AV-118", "DB/Exploit.RedisRogue", "Exploit", "ServerTakeover", "CRITICAL", ["CONFIG SET dir ", "dbfilename"], "Redis unauthorized RCE writing cron/SSH keys via SAVE.", "AV-SIG-118", "Linux/Redis", "T1190"),
+  makeSig("AV-119", "Python/Exploit.SSTIJinja", "Exploit", "RemoteCodeExec", "CRITICAL", ["__mro__[1].__subclasses__()", "Popen"], "Python Jinja2/Flask SSTI remote code execution gadget.", "AV-SIG-119", "Python/Web", "T1190"),
 ];
 
 const PE_INJECTION_APIS = [
@@ -224,21 +320,70 @@ const PE_INJECTION_APIS = [
   fromChunks(["WriteProcess", "Memory"]),
   fromChunks(["CreateRemote", "Thread"]),
   fromChunks(["NtUnmapView", "OfSection"]),
+  fromChunks(["QueueUser", "APC"]),
+  fromChunks(["SetThread", "Context"]),
+  fromChunks(["NtAllocateVirtual", "Memory"]),
+  fromChunks(["RtlMove", "Memory"]),
 ];
+
+const PE_ANTIDEBUG_APIS = [
+  "IsDebuggerPresent",
+  "CheckRemoteDebuggerPresent",
+  "NtQueryInformationProcess",
+  "OutputDebugStringA",
+  "GetTickCount64",
+];
+
+const PE_STEALER_APIS = [
+  "CryptUnprotectData",
+  "OpenClipboard",
+  "GetClipboardData",
+  "GetAsyncKeyState",
+  "InternetOpenUrlA",
+  "URLDownloadToFile",
+];
+
+const PACKER_SECTION_NAMES = new Set([
+  "UPX0", "UPX1", "UPX2", ".aspack", ".adata", ".vmp0", ".vmp1",
+  ".themida", ".petite", ".mpress1", ".mpress2", ".nsp0", ".nsp1", "MEW",
+]);
 
 const DOUBLE_EXT_MASQUERADES = [
-  ".pdf.exe", ".doc.exe", ".docx.exe", ".xls.exe", ".jpg.exe", ".png.exe",
-  ".doc.scr", ".pdf.scr", ".txt.sh", ".pdf.sh", ".jpg.sh", ".png.elf", ".pdf.bat",
+  ".pdf.exe", ".doc.exe", ".docx.exe", ".xls.exe", ".xlsx.exe", ".jpg.exe", ".jpeg.exe",
+  ".png.exe", ".gif.exe", ".mp3.exe", ".mp4.exe", ".zip.exe", ".rar.exe",
+  ".doc.scr", ".pdf.scr", ".jpg.scr", ".mp4.scr", ".txt.sh", ".pdf.sh", ".jpg.sh",
+  ".png.elf", ".pdf.bat", ".pdf.vbs", ".doc.vbs", ".docx.vbs", ".jpg.vbs", ".jpg.lnk",
+  ".pdf.lnk", ".docx.lnk", ".txt.ps1", ".pdf.hta", ".doc.js", ".pdf.jse", ".txt.wsf",
 ];
 
+const EXEC_EXTENSIONS = new Set([
+  ".exe", ".dll", ".scr", ".com", ".sys", ".elf", ".so", ".dylib", ".bin", ".out", ".app",
+]);
+
+const BENIGN_MEDIA_DOC_EXTS = new Set([
+  ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg", ".ico",
+  ".pdf", ".txt", ".md", ".csv", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+  ".mp3", ".wav", ".ogg", ".mp4", ".mkv", ".avi", ".mov", ".json", ".xml", ".html",
+]);
+
 const SYSTEM_TRUSTED_EXE_PREFIXES = [
-  "/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/", "/lib/", "/lib64/",
-  "/bin/", "/sbin/", "/opt/", "/snap/", "/tmp/.mount_", "/app/", "/system/",
-  "/applications/", "/system/library/", "/library/", "/nix/store/", "/var/lib/flatpak/",
-  "c:\\program files\\", "c:\\program files (x86)\\", "c:\\windows\\system32\\",
+  // Linux / Unix OS & package paths
+  "/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/", "/usr/include/",
+  "/usr/share/doc/", "/usr/share/man/", "/lib/", "/lib64/",
+  "/bin/", "/sbin/", "/opt/", "/snap/", "/tmp/.mount_", "/app/",
+  "/nix/store/", "/var/lib/flatpak/",
+  // macOS OS, frameworks, Homebrew & developer paths
+  "/system/", "/system/library/", "/library/", "/library/developer/",
+  "/applications/", "/opt/homebrew/", "/usr/local/cellar/",
+  // Windows OS, .NET & Program Files paths
+  "c:\\program files\\", "c:\\program files (x86)\\",
+  "c:\\windows\\system32\\", "c:\\windows\\syswow64\\",
+  "c:\\windows\\winsxs\\", "c:\\windows\\microsoft.net\\",
+  "c:\\programdata\\microsoft\\",
 ];
 
 export const BENIGN_DESKTOP_DAEMONS = new Set([
+  // Linux desktop & system daemons
   "gnome-shell", "gnome-session", "gnome-session-binary", "gnome-session-ctl",
   "gnome-keyring-daemon", "gnome-terminal-server", "gsd-xsettings", "gsd-power",
   "gsd-media-keys", "gsd-color", "gsd-keyboard", "gsd-sound", "gsd-wacom",
@@ -254,9 +399,18 @@ export const BENIGN_DESKTOP_DAEMONS = new Set([
   "flatpak-dbus-proxy", "flatpak-portal", "snapd", "packagekitd", "fwupd", "upowerd", "udisksd",
   "networkmanager", "wpa_supplicant", "avahi-daemon", "cupsd", "bluetoothd", "thermald",
   "dockerd", "containerd", "containerd-shim", "containerd-shim-runc-v2", "podman", "conmon",
-  "sshd", "cron", "crond", "nix-daemon", "ollama",
+  "sshd", "cron", "crond", "nix-daemon", "ollama", "chronyd", "ntpd", "rsyslogd",
   "code", "codium", "cursor", "electron", "spotify", "discord", "slack", "telegram-desktop",
   "vlc", "gimp", "blender", "obs", "nautilus", "dolphin", "thunar", "konsole", "alacritty", "kitty", "tmux", "screen",
+  // Windows core OS processes (never flag OS plumbing)
+  "svchost", "explorer", "services", "lsass", "csrss", "wininit", "winlogon",
+  "dwm", "smss", "spoolsv", "searchhost", "searchindexer", "taskhostw",
+  "msmpeng", "smartscreen", "onedrive", "conhost", "windowsterminal", "wt", "fontdrvhost",
+  // macOS core OS daemons
+  "launchd", "kernel_task", "windowserver", "finder", "dock", "mds", "mds_stores",
+  "mdworker", "cfprefsd", "loginwindow", "spotlight", "controlcenter", "notificationcenter",
+  "trustd", "coreaudiod", "coreservicesd", "configd", "fseventsd", "airportd",
+  "diskarbitrationd", "distnoted", "syslogd", "notifyd", "kextd", "opendirectoryd",
 ]);
 
 export function isAegisOwnSourceFile(filePath: string): boolean {
@@ -381,7 +535,317 @@ export interface DetectedFileFormat {
   isExecutable: boolean;
   isElf: boolean;
   isPe: boolean;
+  isMachO?: boolean;
+  isLnk?: boolean;
+  isPdf?: boolean;
+  isZip?: boolean;
   elfClass?: "32-bit" | "64-bit";
+}
+
+export interface PeSectionInfo {
+  name: string;
+  virtual_size: number;
+  raw_size: number;
+  entropy: number;
+  executable: boolean;
+  writable: boolean;
+  rwx: boolean;
+  suspicious_packer_name: boolean;
+}
+
+export function parsePeSections(buf: Buffer): PeSectionInfo[] {
+  const sections: PeSectionInfo[] = [];
+  if (buf.length < 0x40 || buf[0] !== 0x4d || buf[1] !== 0x5a) return sections;
+  const peOffset = buf.readUInt32LE(0x3c);
+  if (peOffset < 0x40 || peOffset + 24 > buf.length) return sections;
+  if (buf[peOffset] !== 0x50 || buf[peOffset + 1] !== 0x45 || buf[peOffset + 2] !== 0x00 || buf[peOffset + 3] !== 0x00) {
+    return sections;
+  }
+  const numSections = Math.min(buf.readUInt16LE(peOffset + 6), 32);
+  const sizeOptHdr = buf.readUInt16LE(peOffset + 20);
+  const tableStart = peOffset + 24 + sizeOptHdr;
+  for (let i = 0; i < numSections; i++) {
+    const off = tableStart + i * 40;
+    if (off + 40 > buf.length) break;
+    const rawName = buf.subarray(off, off + 8).toString("ascii").replace(/\0/g, "").trim() || `.sec${i}`;
+    const virtual_size = buf.readUInt32LE(off + 8);
+    const raw_size = buf.readUInt32LE(off + 16);
+    const raw_ptr = buf.readUInt32LE(off + 20);
+    const chars = buf.readUInt32LE(off + 36);
+    const executable = Boolean(chars & 0x20000000);
+    const writable = Boolean(chars & 0x80000000);
+    let entropy = 0;
+    if (raw_size > 0 && raw_ptr > 0 && raw_ptr < buf.length) {
+      const end = Math.min(buf.length, raw_ptr + raw_size, raw_ptr + 512 * 1024);
+      entropy = calculateShannonEntropy(buf.subarray(raw_ptr, end));
+    }
+    sections.push({
+      name: rawName,
+      virtual_size,
+      raw_size,
+      entropy,
+      executable,
+      writable,
+      rwx: executable && writable,
+      suspicious_packer_name: PACKER_SECTION_NAMES.has(rawName) || PACKER_SECTION_NAMES.has(rawName.toLowerCase()),
+    });
+  }
+  return sections;
+}
+
+export function extractUtf16LeAscii(buf: Buffer, maxLen = 128 * 1024): string {
+  const limit = Math.min(buf.length - (buf.length % 2), maxLen);
+  if (limit < 8) return "";
+  let out = "";
+  let run = "";
+  for (let i = 0; i < limit; i += 2) {
+    const lo = buf[i];
+    const hi = buf[i + 1];
+    if (hi === 0 && lo >= 0x20 && lo <= 0x7e) {
+      run += String.fromCharCode(lo);
+    } else {
+      if (run.length >= 6) out += `${run}\n`;
+      run = "";
+    }
+  }
+  if (run.length >= 6) out += run;
+  return out;
+}
+
+export interface ElfSecurityInfo {
+  elf_class: "ELF32" | "ELF64";
+  machine: string;
+  is_pie_or_so: boolean;
+  has_interp: boolean;
+  rwx_segments: number;
+  high_entropy_load_segments: number;
+  section_count: number;
+  stripped_or_no_sections: boolean;
+  suspicious_sections: string[];
+}
+
+export interface MachOInfo {
+  arch: "Mach-O 32" | "Mach-O 64" | "Mach-O FAT";
+  is_fat: boolean;
+}
+
+const ELF_MACHINE_NAMES: Record<number, string> = {
+  3: "x86",
+  40: "ARM",
+  62: "x86_64",
+  183: "aarch64",
+  8: "MIPS",
+  243: "RISC-V",
+};
+
+export function parseElfInfo(buf: Buffer): ElfSecurityInfo | null {
+  if (buf.length < 52 || buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) {
+    return null;
+  }
+  const elfClass = buf[4] === 2 ? "ELF64" : buf[4] === 1 ? "ELF32" : null;
+  const littleEndian = buf[5] === 1;
+  if (!elfClass) return null;
+
+  const u16 = (off: number) => (littleEndian ? buf.readUInt16LE(off) : buf.readUInt16BE(off));
+  const u32 = (off: number) => (littleEndian ? buf.readUInt32LE(off) : buf.readUInt32BE(off));
+  const u64Num = (off: number) => {
+    const lo = u32(littleEndian ? off : off + 4);
+    const hi = u32(littleEndian ? off + 4 : off);
+    return hi * 0x100000000 + lo;
+  };
+
+  const eType = u16(16);
+  const eMachine = u16(18);
+  const phOff = elfClass === "ELF64" ? (buf.length >= 64 ? u64Num(32) : 0) : u32(28);
+  const phEntSize = elfClass === "ELF64" ? (buf.length >= 64 ? u16(54) : 0) : u16(42);
+  const phNum = Math.min(elfClass === "ELF64" ? (buf.length >= 64 ? u16(56) : 0) : u16(44), 64);
+  const shNum = elfClass === "ELF64" ? (buf.length >= 64 ? u16(60) : 0) : u16(48);
+
+  let hasInterp = false;
+  let rwxSegments = 0;
+  let highEntropyLoadSegments = 0;
+
+  if (phOff > 0 && phEntSize >= 32) {
+    for (let i = 0; i < phNum; i++) {
+      const off = phOff + i * phEntSize;
+      if (off + phEntSize > buf.length) break;
+      const pType = u32(off);
+      const pFlags = elfClass === "ELF64" ? u32(off + 4) : u32(off + 24);
+      const pOffset = elfClass === "ELF64" ? u64Num(off + 8) : u32(off + 4);
+      const pFileSz = elfClass === "ELF64" ? u64Num(off + 32) : u32(off + 16);
+
+      if (pType === 3) hasInterp = true; // PT_INTERP
+      if (pType === 1) {
+        // PT_LOAD: PF_X=1, PF_W=2, PF_R=4
+        const isExec = Boolean(pFlags & 1);
+        const isWrite = Boolean(pFlags & 2);
+        if (isExec && isWrite) rwxSegments++;
+        if (isExec && pFileSz >= 4096 && pOffset > 0 && pOffset < buf.length) {
+          const end = Math.min(buf.length, pOffset + pFileSz, pOffset + 512 * 1024);
+          if (end - pOffset >= 2048 && calculateShannonEntropy(buf.subarray(pOffset, end)) >= 7.5) {
+            highEntropyLoadSegments++;
+          }
+        }
+      }
+    }
+  }
+
+  const suspiciousSections: string[] = [];
+  const lowSample = buf.subarray(0, Math.min(buf.length, 64 * 1024)).toString("latin1").toLowerCase();
+  for (const tag of [".upx", ".packed", ".vmp", ".themida", ".aspack", ".mpress", ".enigma"]) {
+    if (lowSample.includes(tag)) suspiciousSections.push(tag);
+  }
+
+  return {
+    elf_class: elfClass,
+    machine: ELF_MACHINE_NAMES[eMachine] || `EM_${eMachine}`,
+    is_pie_or_so: eType === 3,
+    has_interp: hasInterp,
+    rwx_segments: rwxSegments,
+    high_entropy_load_segments: highEntropyLoadSegments,
+    section_count: shNum,
+    stripped_or_no_sections: shNum === 0,
+    suspicious_sections: suspiciousSections,
+  };
+}
+
+export function parseMachOInfo(buf: Buffer): MachOInfo | null {
+  if (buf.length < 4) return null;
+  const m = buf.readUInt32BE(0);
+  if (m === 0xcffaedfe || m === 0xfeedfacf) return { arch: "Mach-O 64", is_fat: false };
+  if (m === 0xcefaedfe || m === 0xfeedface) return { arch: "Mach-O 32", is_fat: false };
+  if (m === 0xcafebabe && buf.length >= 8 && buf.readUInt32BE(4) <= 16) return { arch: "Mach-O FAT", is_fat: true };
+  return null;
+}
+
+const XOR_RECOVERY_MARKERS = [
+  "eicar-standard-antivirus",
+  "sekurlsa::logonpasswords",
+  "stratum+tcp://",
+  "powershell -enc",
+  "bash -i >& /dev/tcp/",
+  "eval($_post",
+];
+
+export function detectSingleByteXorPayload(buf: Buffer): { key: number; method: string; decoded: string } | null {
+  if (buf.length < 18 || buf.length > 128 * 1024) return null;
+  const sampleLen = Math.min(buf.length, 4096);
+  // Fast anchor check across keys 1..255 on first 4KB slice
+  const probe = Buffer.allocUnsafe(sampleLen);
+  for (let key = 1; key <= 255; key++) {
+    let printable = 0;
+    for (let i = 0; i < sampleLen; i++) {
+      const b = buf[i] ^ key;
+      probe[i] = b;
+      if ((b >= 32 && b <= 126) || b === 9 || b === 10 || b === 13) printable++;
+    }
+    if (printable / sampleLen < 0.78) continue;
+    const decLower = probe.toString("latin1").toLowerCase();
+    for (const marker of XOR_RECOVERY_MARKERS) {
+      if (decLower.includes(marker)) {
+        return {
+          key,
+          method: `XOR-0x${key.toString(16).padStart(2, "0")}`,
+          decoded: probe.toString("utf8").slice(0, 2048),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+export function extractDeobfuscatedPayloads(text: string): Array<{ method: string; decoded: string }> {
+  const out: Array<{ method: string; decoded: string }> = [];
+  if (!text || text.length < 16) return out;
+  const sample = text.slice(0, 128 * 1024);
+
+  // 0. Normalize PowerShell backtick obfuscation & Bash ${IFS} splitting
+  if (/`[a-zA-Z]/.test(sample)) {
+    const stripped = sample.replace(/`(?=[A-Za-z0-9\-_.])/g, "");
+    if (stripped !== sample) {
+      out.push({ method: "PS-BacktickStrip", decoded: stripped.slice(0, 4096) });
+    }
+  }
+  if (/\$\{IFS\}/i.test(sample)) {
+    const norm = sample.replace(/\$\{IFS\}/gi, " ");
+    out.push({ method: "Bash-IFSNormalize", decoded: norm.slice(0, 4096) });
+  }
+  if (/['"][a-zA-Z0-9_.:\/\\-]{2,12}['"]\s*\+\s*['"][a-zA-Z0-9_.:\/\\-]{2,12}['"]/.test(sample)) {
+    const joined = sample.replace(/(['"])([A-Za-z0-9_.:\/\\-]{1,24})\1\s*\+\s*(['"])([A-Za-z0-9_.:\/\\-]{1,24})\3/g, "$2$4");
+    if (joined !== sample) {
+      out.push({ method: "StringConcatFold", decoded: joined.slice(0, 4096) });
+    }
+  }
+
+  // 1. Base64 blobs (UTF-8 and UTF-16LE PowerShell -enc payloads) with 2-pass recursive unwrap
+  const decodeOneB64 = (blob: string): { isUtf16: boolean; decoded: string } | null => {
+    try {
+      const decBuf = Buffer.from(blob, "base64");
+      if (decBuf.length < 12) return null;
+      let nulls = 0;
+      const checkLen = Math.min(decBuf.length, 64);
+      for (let i = 1; i < checkLen; i += 2) if (decBuf[i] === 0) nulls++;
+      const isUtf16 = checkLen >= 12 && nulls >= checkLen / 4;
+      const decoded = isUtf16 ? decBuf.toString("utf16le") : decBuf.toString("utf8");
+      const printable = decoded.replace(/[^\x20-\x7e\r\n\t]/g, "").length;
+      if (printable / Math.max(1, decoded.length) >= 0.7) {
+        return { isUtf16, decoded: decoded.slice(0, 4096) };
+      }
+    } catch {}
+    return null;
+  };
+
+  const b64Matches = sample.match(/[A-Za-z0-9+/]{36,}={0,2}/g) || [];
+  const seenB64 = new Set<string>();
+  for (const blob of b64Matches.slice(0, 10)) {
+    if (seenB64.has(blob)) continue;
+    seenB64.add(blob);
+    const pass1 = decodeOneB64(blob);
+    if (!pass1) continue;
+    out.push({ method: pass1.isUtf16 ? "Base64+UTF16LE" : "Base64", decoded: pass1.decoded });
+    // Pass 2: nested Base64 inside decoded script (accept shorter >=24 char encoded commands)
+    const nested = pass1.decoded.match(/[A-Za-z0-9+/]{24,}={0,2}/g) || [];
+    for (const nBlob of nested.slice(0, 2)) {
+      if (seenB64.has(nBlob)) continue;
+      seenB64.add(nBlob);
+      const pass2 = decodeOneB64(nBlob);
+      if (pass2) {
+        out.push({ method: pass2.isUtf16 ? "Base64x2+UTF16LE" : "Base64x2", decoded: pass2.decoded });
+      }
+    }
+  }
+
+  // 2. Hex-escape sequences (\xNN)
+  const hexRuns = sample.match(/(?:\\x[0-9a-fA-F]{2}){8,}/g) || [];
+  for (const run of hexRuns.slice(0, 4)) {
+    try {
+      const bytes = run.match(/[0-9a-fA-F]{2}/g) || [];
+      const decoded = Buffer.from(bytes.join(""), "hex").toString("utf8");
+      out.push({ method: "HexEscape", decoded: decoded.slice(0, 2048) });
+    } catch {}
+  }
+
+  // 3. URL-encoded script blobs
+  if ((sample.match(/%[0-9a-fA-F]{2}/g) || []).length >= 8) {
+    try {
+      const decoded = decodeURIComponent(sample.replace(/%(?![0-9a-fA-F]{2})/g, "%25"));
+      if (decoded !== sample) {
+        out.push({ method: "UrlDecode", decoded: decoded.slice(0, 4096) });
+      }
+    } catch {}
+  }
+
+  // 4. String.fromCharCode(...) obfuscation
+  const charCodeRe = /fromCharCode\s*\(([\d,\s]{12,})\)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = charCodeRe.exec(sample)) !== null && out.length < 20) {
+    const nums = m[1].split(",").map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n >= 9 && n <= 126);
+    if (nums.length >= 6) {
+      out.push({ method: "FromCharCode", decoded: String.fromCharCode(...nums).slice(0, 2048) });
+    }
+  }
+
+  return out;
 }
 
 export function detectFileFormat(buf: Buffer, targetLabel = ""): DetectedFileFormat {
@@ -405,10 +869,14 @@ export function detectFileFormat(buf: Buffer, targetLabel = ""): DetectedFileFor
       (b[0] === 0xfe && b[1] === 0xed && b[2] === 0xfa && b[3] === 0xcf) ||
       (b[0] === 0xca && b[1] === 0xfe && b[2] === 0xba && b[3] === 0xbe))
   ) {
-    return { format: "Mach-O Executable", isBenignCompressed: false, isExecutable: true, isElf: false, isPe: false };
+    return { format: "Mach-O Executable", isBenignCompressed: false, isExecutable: true, isElf: false, isPe: false, isMachO: true };
+  }
+  // Windows Shell Link (.lnk) binary header
+  if (b.length >= 20 && b[0] === 0x4c && b[1] === 0x00 && b[2] === 0x00 && b[3] === 0x00 && b[4] === 0x01 && b[5] === 0x14 && b[6] === 0x02 && b[7] === 0x00) {
+    return { format: "Windows Shortcut (LNK)", isBenignCompressed: false, isExecutable: true, isElf: false, isPe: false, isLnk: true };
   }
   if (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && (b[2] === 0x03 || b[2] === 0x05)) {
-    return { format: "ZIP/OpenXML Archive", isBenignCompressed: true, isExecutable: false, isElf: false, isPe: false };
+    return { format: "ZIP/OpenXML Archive", isBenignCompressed: true, isExecutable: false, isElf: false, isPe: false, isZip: true };
   }
   if (b.length >= 3 && b[0] === 0x1f && b[1] === 0x8b && b[2] === 0x08) {
     return { format: "GZIP Compressed Stream", isBenignCompressed: true, isExecutable: false, isElf: false, isPe: false };
@@ -429,7 +897,7 @@ export function detectFileFormat(buf: Buffer, targetLabel = ""): DetectedFileFor
     return { format: "JPEG Image", isBenignCompressed: true, isExecutable: false, isElf: false, isPe: false };
   }
   if (b.length >= 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) {
-    return { format: "PDF Document", isBenignCompressed: true, isExecutable: false, isElf: false, isPe: false };
+    return { format: "PDF Document", isBenignCompressed: true, isExecutable: false, isElf: false, isPe: false, isPdf: true };
   }
   if (b.length >= 4 && b[0] === 0x00 && b[1] === 0x61 && b[2] === 0x73 && b[3] === 0x6d) {
     return { format: "WebAssembly Module", isBenignCompressed: true, isExecutable: false, isElf: false, isPe: false };
@@ -444,6 +912,71 @@ export function detectFileFormat(buf: Buffer, targetLabel = ""): DetectedFileFor
   return { format: "Raw/Text Payload", isBenignCompressed: false, isExecutable: false, isElf: false, isPe: false };
 }
 
+function buildAvResult(base: {
+  targetLabel: string;
+  bufLength: number;
+  sha256: string;
+  sha1: string;
+  md5: string;
+  entropy: number;
+  format: string;
+  status: "clean" | "suspicious" | "infected" | "user_whitelisted";
+  is_infected: boolean;
+  risk_score: number;
+  threat_name?: string;
+  rule_matched: string;
+  detection_method: string;
+  family: string;
+  category: string;
+  confidence: "HIGH" | "MEDIUM" | "LOW";
+  indicators: string[];
+  matched_layers: string[];
+  yara_rules?: string[];
+  deobfuscated_hits?: string[];
+  pe_sections?: PeSectionInfo[];
+  elf_info?: ElfSecurityInfo | null;
+  macho_info?: MachOInfo | null;
+  remediation_status: string;
+  remediation_advice: string;
+  user_verdict?: string;
+}) {
+  return {
+    id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    target_path: base.targetLabel,
+    file_path: base.targetLabel,
+    is_infected: base.is_infected,
+    threat_name: base.threat_name,
+    malware_name: base.threat_name,
+    rule_matched: base.rule_matched,
+    detection_method: base.detection_method,
+    family: base.family,
+    category: base.category,
+    confidence: base.confidence,
+    entropy: base.entropy,
+    file_size: base.bufLength,
+    is_quarantined: false,
+    quarantined: false,
+    hash_sha256: base.sha256,
+    sha256: base.sha256,
+    hash_sha1: base.sha1,
+    hash_md5: base.md5,
+    format: base.format,
+    risk_score: Math.max(0, Math.min(100, Math.round(base.risk_score))),
+    matched_layers: base.matched_layers,
+    yara_rules: base.yara_rules || [],
+    deobfuscated_hits: base.deobfuscated_hits || [],
+    pe_sections: base.pe_sections || [],
+    elf_info: base.elf_info || undefined,
+    macho_info: base.macho_info || undefined,
+    indicators: base.indicators,
+    remediation_status: base.remediation_status,
+    remediation_advice: base.remediation_advice,
+    user_verdict: base.user_verdict,
+    scanned_at: Date.now(),
+    status: base.status,
+  };
+}
+
 export function scanBytesWithEngine(
   targetLabel: string,
   buf: Buffer,
@@ -451,13 +984,17 @@ export function scanBytesWithEngine(
   threatIntelFeed: Array<{ ioc: string; kind: string; feed: string; threat_type: string; confidence: number }>
 ): any {
   const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+  const sha1 = crypto.createHash("sha1").update(buf).digest("hex");
   const md5 = crypto.createHash("md5").update(buf).digest("hex");
   const entropy = calculateShannonEntropy(buf);
   const format = detectFileFormat(buf, targetLabel);
   const latin1Content = buf.toString("latin1");
+  const latin1Lower = latin1Content.toLowerCase();
+  const baseName = path.basename(targetLabel);
   const targetLower = targetLabel.toLowerCase();
+  const ext = path.extname(targetLower);
 
-  // Never flag Aegis-Guard's own binary or security definition files
+  // Layer 0: Never flag Aegis-Guard's own binary or security definition files
   if (
     targetLower.includes("aegis-guard") ||
     targetLower.includes("aegis-process-engine") ||
@@ -465,214 +1002,575 @@ export function scanBytesWithEngine(
     targetLower.includes("aegis-installer") ||
     isAegisOwnSourceFile(targetLabel)
   ) {
-    return {
-      id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      target_path: targetLabel,
-      file_path: targetLabel,
+    return buildAvResult({
+      targetLabel,
+      bufLength: buf.length,
+      sha256,
+      sha1,
+      md5,
+      entropy,
+      format: format.format,
+      status: "clean",
       is_infected: false,
+      risk_score: 0,
       rule_matched: "AEGIS_SELF_PROTECTED",
       detection_method: "Self-Integrity Exclusion",
       family: "Trusted",
       category: "Clean",
       confidence: "HIGH",
-      entropy,
-      file_size: buf.length,
-      is_quarantined: false,
-      quarantined: false,
-      hash_sha256: sha256,
-      sha256,
-      indicators: [`SELF_COMPONENT`, `FORMAT:${format.format}`],
+      indicators: ["SELF_COMPONENT", `FORMAT:${format.format}`],
+      matched_layers: ["Self-Integrity"],
       remediation_status: "CLEAN",
-      scanned_at: Date.now(),
-      status: "clean",
-    };
+      remediation_advice: "Trusted Aegis-Guard component. No action required.",
+    });
   }
 
+  // Layer 0b: User Safeguard Whitelist
   const wl = trustedApps.find((a) => a.path === targetLabel || a.sha256 === sha256);
   if (wl) {
-    return {
-      id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      target_path: targetLabel,
-      file_path: targetLabel,
+    return buildAvResult({
+      targetLabel,
+      bufLength: buf.length,
+      sha256,
+      sha1,
+      md5,
+      entropy,
+      format: format.format,
+      status: "user_whitelisted",
       is_infected: false,
+      risk_score: 0,
       rule_matched: "USER_SAFEGUARD_WHITELIST",
       detection_method: "Developer Safeguard Exclusion",
-      user_verdict: "trusted_user_app",
       family: "Trusted",
       category: "Whitelisted",
       confidence: "HIGH",
-      entropy,
-      file_size: buf.length,
-      is_quarantined: false,
-      quarantined: false,
-      hash_sha256: sha256,
-      sha256,
       indicators: [`WHITELISTED:${wl.name || wl.path}`, `FORMAT:${format.format}`],
+      matched_layers: ["Whitelist"],
       remediation_status: "SAFEGUARDED",
-      scanned_at: Date.now(),
-      status: "user_whitelisted",
-    };
+      remediation_advice: "Protected by user safeguard whitelist.",
+      user_verdict: "trusted_user_app",
+    });
   }
 
-  // 1. Threat Intel Cryptographic Hashes (MD5/SHA256)
-  const hashHit = threatIntelFeed.find((e) => (e.kind === "sha256" && e.ioc === sha256) || (e.kind === "md5" && e.ioc === md5));
+  // Layer 1: Threat Intel Cryptographic Hash Match (SHA-256 / SHA-1 / MD5)
+  const hashHit = threatIntelFeed.find(
+    (e) =>
+      (e.kind === "sha256" && e.ioc.toLowerCase() === sha256) ||
+      (e.kind === "sha1" && e.ioc.toLowerCase() === sha1) ||
+      (e.kind === "md5" && e.ioc.toLowerCase() === md5)
+  );
   if (hashHit) {
-    return {
-      id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      target_path: targetLabel,
-      file_path: targetLabel,
+    return buildAvResult({
+      targetLabel,
+      bufLength: buf.length,
+      sha256,
+      sha1,
+      md5,
+      entropy,
+      format: format.format,
+      status: "infected",
       is_infected: true,
+      risk_score: 100,
       threat_name: `ThreatIntel/${hashHit.threat_type}`,
-      malware_name: `ThreatIntel/${hashHit.threat_type}`,
       rule_matched: `IOC-HASH-${hashHit.kind.toUpperCase()}`,
-      detection_method: "Cryptographic Hash Feed Match",
+      detection_method: "Cryptographic Hash Feed Match (SHA-256/SHA-1/MD5)",
       family: hashHit.threat_type,
       category: hashHit.threat_type,
       confidence: "HIGH",
-      entropy,
-      file_size: buf.length,
-      is_quarantined: false,
-      quarantined: false,
-      hash_sha256: sha256,
-      sha256,
       indicators: [`${hashHit.kind.toUpperCase()}:${hashHit.ioc}`, `FEED:${hashHit.feed}`],
+      matched_layers: ["HashIntel"],
+      yara_rules: [`IOC_MATCH_${hashHit.kind.toUpperCase()}`],
       remediation_status: "UNREMEDIATED",
-      scanned_at: Date.now(),
-      status: "infected",
-    };
+      remediation_advice: "Known malicious file hash confirmed by Threat Intel. Quarantine and remove immediately.",
+    });
   }
 
-  const isSystemTrustedPath = SYSTEM_TRUSTED_EXE_PREFIXES.some((p) => targetLower.replace(/\\/g, "/").startsWith(p.replace(/\\/g, "/")));
+  const isSystemTrustedPath = SYSTEM_TRUSTED_EXE_PREFIXES.some((p) =>
+    targetLower.replace(/\\/g, "/").startsWith(p.replace(/\\/g, "/"))
+  );
 
-  // 2. Binary & String Signature Inspection (skip false hits inside benign compressed containers and system libs for generic APIs)
+  // Layer 2: Direct Signature Inspection (ASCII + UTF-16LE wide strings for PE/LNK/PowerShell)
+  const utf16Text = !format.isBenignCompressed && (format.isPe || format.isLnk || buf.length < 512 * 1024)
+    ? extractUtf16LeAscii(buf)
+    : "";
+  const utf16Lower = utf16Text.toLowerCase();
+
+  const matchSigInText = (sig: VirusSignature, rawText: string, lowerText: string): boolean => {
+    if (rawText.includes(sig.pattern)) return true;
+    const pLow = sig.pattern.toLowerCase();
+    // Case-insensitive match only for sufficiently specific signatures (>= 8 chars) to avoid false positives
+    if (pLow.length >= 8 && lowerText.includes(pLow)) return true;
+    return false;
+  };
+
+  const isDocOrSourceFile =
+    /\.(md|txt|rst|json|yaml|yml|toml|lock|csv|log|ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|swift|c|h|cc|cpp|hpp|cs|rb|php|html|css|svg|xml|sql)$/.test(
+      targetLower
+    );
+
   for (const sig of VIRUS_SIGNATURES) {
-    if (sig.id === "AV-001" && format.isBenignCompressed) continue;
-    // Generic runtime/API strings (memfd_create, TCPSocket.open, ReflectiveLoader, UPX) should not false-positive on OS/SDK paths
-    if (["AV-001", "AV-016", "AV-020", "AV-021"].includes(sig.id) && isSystemTrustedPath) continue;
+    if (sig.id === "AV-001") {
+      // "UPX!" is only 4 bytes: require actual executable header + elevated entropy to prevent random collisions
+      if (format.isBenignCompressed || !format.isExecutable || entropy < 6.5 || isSystemTrustedPath) continue;
+    }
+    if (["AV-016", "AV-020", "AV-021", "AV-063", "AV-069"].includes(sig.id) && isSystemTrustedPath) continue;
     if (format.isBenignCompressed && sig.id !== "AV-000") continue;
 
-    if (buf.includes(Buffer.from(sig.pattern, "utf8")) || latin1Content.includes(sig.pattern)) {
-      return {
-        id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        target_path: targetLabel,
-        file_path: targetLabel,
-        is_infected: true,
+    // Context-gate generic API strings so clean Ruby/C/Rust/docs never false-positive across any OS
+    if (sig.id === "AV-020" && !/(\/bin\/sh|\/bin\/bash|exec\(|popen|system\(|eval\()/i.test(latin1Content)) {
+      continue;
+    }
+    if (sig.id === "AV-021" && isDocOrSourceFile) continue;
+    if (sig.id === "AV-069" && isDocOrSourceFile) continue;
+
+    if (
+      buf.includes(Buffer.from(sig.pattern, "utf8")) ||
+      matchSigInText(sig, latin1Content, latin1Lower) ||
+      (utf16Text && matchSigInText(sig, utf16Text, utf16Lower))
+    ) {
+      // Packed UPX executable alone is suspicious (review), not confirmed malware infection
+      const isWeakPackerOnly = sig.id === "AV-001";
+      const score = isWeakPackerOnly
+        ? 58
+        : sig.severity === "CRITICAL"
+        ? 96
+        : sig.severity === "HIGH"
+        ? 86
+        : sig.severity === "MEDIUM"
+        ? 65
+        : 40;
+      return buildAvResult({
+        targetLabel,
+        bufLength: buf.length,
+        sha256,
+        sha1,
+        md5,
+        entropy,
+        format: format.format,
+        status: isWeakPackerOnly ? "suspicious" : "infected",
+        is_infected: !isWeakPackerOnly,
+        risk_score: score,
         threat_name: sig.name,
-        malware_name: sig.name,
         rule_matched: `${sig.rule_code}: ${sig.name}`,
-        detection_method: "Deep Byte Signature Scan",
+        detection_method: "Deep Byte & Wide-String Signature Engine",
         family: sig.family,
         category: sig.category,
-        confidence: "HIGH",
-        entropy,
-        file_size: buf.length,
-        is_quarantined: false,
-        quarantined: false,
-        hash_sha256: sha256,
-        sha256,
-        indicators: [sig.pattern, `FORMAT:${format.format}`, `SHA256:${sha256.substring(0, 12)}...`, `ENTROPY:${entropy}`],
-        remediation_status: "UNREMEDIATED",
-        scanned_at: Date.now(),
-        status: "infected",
-      };
+        confidence: isWeakPackerOnly ? "MEDIUM" : "HIGH",
+        indicators: [sig.pattern, `FORMAT:${format.format}`, `SHA256:${sha256.slice(0, 12)}...`, `ENTROPY:${entropy}`],
+        matched_layers: ["SignatureDB", ...(utf16Text && matchSigInText(sig, utf16Text, utf16Lower) ? ["UTF16LE"] : [])],
+        yara_rules: [`SIG_${sig.id.replace("-", "_")}`],
+        remediation_status: isWeakPackerOnly ? "REVIEW_REQUIRED" : "UNREMEDIATED",
+        remediation_advice: isWeakPackerOnly
+          ? "Binary is packed with UPX. Verify publisher origin before allowing execution."
+          : `Confirmed ${sig.family} signature (${sig.mitre_technique}). Quarantine immediately and audit source device/process.`,
+      });
     }
   }
 
-  // 3a. Masqueraded double extension detection (e.g. invoice.pdf.exe / photo.png.elf)
-  if (DOUBLE_EXT_MASQUERADES.some((ext) => targetLower.endsWith(ext))) {
-    return {
-      id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      target_path: targetLabel,
-      file_path: targetLabel,
-      is_infected: false,
-      threat_name: "Heuristic/Masquerade.DoubleExt",
-      malware_name: "Heuristic/Masquerade.DoubleExt",
-      rule_matched: "HEUR-EXT-001",
-      detection_method: "Filename Extension Masquerade Check",
-      family: "Trojan",
-      category: "Masquerade",
-      confidence: "HIGH",
-      entropy,
-      file_size: buf.length,
-      is_quarantined: false,
-      quarantined: false,
-      hash_sha256: sha256,
-      sha256,
-      indicators: [`DOUBLE_EXTENSION:${path.basename(targetLabel)}`, `FORMAT:${format.format}`],
-      remediation_status: "REVIEW_REQUIRED",
-      scanned_at: Date.now(),
-      status: "suspicious",
-    };
-  }
-
-  // 3b. PE Multi-Indicator Process Injection Heuristic
-  if (format.isPe) {
-    const matchedPeApis = PE_INJECTION_APIS.filter((api) => latin1Content.includes(api));
-    if (matchedPeApis.length >= 2) {
-      return {
-        id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        target_path: targetLabel,
-        file_path: targetLabel,
-        is_infected: false,
-        threat_name: "Heuristic/PE.ProcessInjection",
-        malware_name: "Heuristic/PE.ProcessInjection",
-        rule_matched: "HEUR-PE-001",
-        detection_method: "PE Import & Injection Heuristic",
-        family: "Trojan",
-        category: "ProcessInjection",
-        confidence: "HIGH",
-        entropy,
-        file_size: buf.length,
-        is_quarantined: false,
-        quarantined: false,
-        hash_sha256: sha256,
-        sha256,
-        indicators: [...matchedPeApis.map((a) => `API:${a}`), `ENTROPY:${entropy}/8.0`],
-        remediation_status: "REVIEW_REQUIRED",
-        scanned_at: Date.now(),
-        status: "suspicious",
-      };
-    }
-  }
-
-  // 3c. Script / Shell Staged Dropper Heuristic (external remote fetch + decode/pipe)
+  // Layer 3: Multi-Stage Deobfuscation Rescan (Base64/UTF-16LE, HexEscape, UrlDecode, FromCharCode)
+  const deobfuscatedHits: string[] = [];
   if (!format.isBenignCompressed && !format.isElf && buf.length < 512 * 1024) {
-    const lowerText = latin1Content.toLowerCase();
-    const hasNet = hasExternalRemoteFetch(lowerText);
-    const hasDecodeStage =
-      lowerText.includes("base64 -d") ||
-      lowerText.includes("base64 --decode") ||
-      lowerText.includes("frombase64string") ||
-      lowerText.includes("invoke-expression");
-    const hasPipeExec = /\|\s*(sh|bash|zsh|dash|python|pwsh)/.test(lowerText);
-    if (hasNet && hasDecodeStage && hasPipeExec) {
-      return {
-        id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        target_path: targetLabel,
-        file_path: targetLabel,
-        is_infected: false,
-        threat_name: "Heuristic/Script.StagedDropper",
-        malware_name: "Heuristic/Script.StagedDropper",
-        rule_matched: "HEUR-SCRIPT-001",
-        detection_method: "Multi-Stage Dropper Script Analysis",
-        family: "Dropper",
-        category: "StagedDropper",
-        confidence: "HIGH",
-        entropy,
-        file_size: buf.length,
-        is_quarantined: false,
-        quarantined: false,
-        hash_sha256: sha256,
-        sha256,
-        indicators: ["EXTERNAL_FETCH", "BASE64_OR_IEX_STAGE", "PIPE_TO_INTERPRETER"],
-        remediation_status: "REVIEW_REQUIRED",
-        scanned_at: Date.now(),
-        status: "suspicious",
-      };
+    const decodedPayloads = extractDeobfuscatedPayloads(latin1Content);
+    for (const dp of decodedPayloads) {
+      const dpLower = dp.decoded.toLowerCase();
+      for (const sig of VIRUS_SIGNATURES) {
+        if (["AV-001", "AV-020"].includes(sig.id)) continue;
+        if (matchSigInText(sig, dp.decoded, dpLower)) {
+          return buildAvResult({
+            targetLabel,
+            bufLength: buf.length,
+            sha256,
+            sha1,
+            md5,
+            entropy,
+            format: format.format,
+            status: "infected",
+            is_infected: true,
+            risk_score: 94,
+            threat_name: `${sig.name} (Deobfuscated)`,
+            rule_matched: `${sig.rule_code}: ${sig.name}`,
+            detection_method: `Deobfuscated Payload Signature Scan (${dp.method})`,
+            family: sig.family,
+            category: sig.category,
+            confidence: "HIGH",
+            indicators: [`DEOBFUSCATED:${dp.method}`, sig.pattern, `ENTROPY:${entropy}`],
+            matched_layers: ["Deobfuscator", "SignatureDB"],
+            yara_rules: ["YARA_SCRIPT_OBFUSCATED_STAGER", `SIG_${sig.id.replace("-", "_")}`],
+            deobfuscated_hits: [`${dp.method}: ${dp.decoded.slice(0, 120).replace(/\s+/g, " ")}`],
+            remediation_status: "UNREMEDIATED",
+            remediation_advice: `Obfuscated ${sig.family} payload decoded via ${dp.method}. Quarantine and block origin immediately.`,
+          });
+        }
+      }
+      if (/(powershell|invoke-expression|wscript\.shell|curl\s+http|wget\s+http|\/bin\/sh|cmd\.exe)/i.test(dp.decoded)) {
+        deobfuscatedHits.push(`${dp.method}: ${dp.decoded.slice(0, 96).replace(/\s+/g, " ")}`);
+      }
     }
   }
 
-  // 3d. ELF Multi-Signal Heuristic Check (volatile temp packed binary or multi-indicator volatile ELF)
+  // Layer 3b: Single-byte XOR encoded malware recovery (for unknown binaries/blobs)
+  if (!format.isBenignCompressed && buf.length >= 18 && buf.length <= 128 * 1024 && !isSystemTrustedPath) {
+    const xorHit = detectSingleByteXorPayload(buf);
+    if (xorHit) {
+      return buildAvResult({
+        targetLabel,
+        bufLength: buf.length,
+        sha256,
+        sha1,
+        md5,
+        entropy,
+        format: format.format,
+        status: "infected",
+        is_infected: true,
+        risk_score: 95,
+        threat_name: `Heuristic/Obfuscated.XORPayload (${xorHit.method})`,
+        rule_matched: `AV-XOR-001: ${xorHit.method}`,
+        detection_method: "Single-Byte XOR Payload Recovery Engine",
+        family: "Loader",
+        category: "ObfuscatedPayload",
+        confidence: "HIGH",
+        indicators: [`XOR_RECOVERED:${xorHit.method}`, `FORMAT:${format.format}`],
+        matched_layers: ["XorDecoder", "SignatureDB"],
+        yara_rules: ["YARA_SINGLE_BYTE_XOR_MALWARE"],
+        deobfuscated_hits: [`${xorHit.method}: ${xorHit.decoded.slice(0, 110).replace(/\s+/g, " ")}`],
+        remediation_status: "UNREMEDIATED",
+        remediation_advice: `XOR-obfuscated malicious payload recovered using key ${xorHit.method}. Quarantine immediately.`,
+      });
+    }
+  }
+
+  // Layer 4: Structural, YARA-Style & Heuristic Multi-Signal Scoring
+  const yaraRules: string[] = [];
+  const matchedLayers: string[] = [];
+  const indicators: string[] = [];
+  let riskScore = 0;
+  let primaryRule = "";
+  let primaryName = "";
+  let primaryFamily = "Suspicious";
+  let primaryCategory = "Heuristic";
+  let primaryMethod = "Multi-Engine Heuristic & YARA Inspection";
+
+  const registerHit = (
+    rule: string,
+    name: string,
+    family: string,
+    category: string,
+    method: string,
+    pts: number,
+    yara?: string,
+    inds: string[] = []
+  ) => {
+    riskScore += pts;
+    if (!primaryRule || pts >= 40) {
+      primaryRule = rule;
+      primaryName = name;
+      primaryFamily = family;
+      primaryCategory = category;
+      primaryMethod = method;
+    }
+    if (yara && !yaraRules.includes(yara)) yaraRules.push(yara);
+    for (const i of inds) {
+      if (!indicators.includes(i)) indicators.push(i);
+    }
+  };
+
+  // 4a. Unicode RTLO (Right-to-Left Override) filename spoofing
+  if (targetLabel.includes("\u202e") || targetLabel.includes("\u202d")) {
+    matchedLayers.push("FilenameSpoof");
+    registerHit(
+      "HEUR-EXT-002",
+      "Heuristic/Masquerade.RTLO_Spoof",
+      "USBWorm",
+      "Masquerade",
+      "Unicode Filename Spoofing Check",
+      75,
+      "YARA_RTLO_MASQUERADE",
+      ["UNICODE_RTLO_CONTROL_CHAR", `FILENAME:${baseName}`]
+    );
+  }
+
+  // 4b. Double extension masquerade (e.g. invoice.pdf.exe, photo.jpg.lnk)
+  if (DOUBLE_EXT_MASQUERADES.some((mExt) => targetLower.endsWith(mExt))) {
+    matchedLayers.push("FilenameSpoof");
+    registerHit(
+      "HEUR-EXT-001",
+      "Heuristic/Masquerade.DoubleExt",
+      "Trojan",
+      "Masquerade",
+      "Filename Extension Masquerade Check",
+      68,
+      "YARA_DOUBLE_EXT_MASQUERADE",
+      [`DOUBLE_EXTENSION:${baseName}`, `FORMAT:${format.format}`]
+    );
+  }
+
+  // 4c. Magic-header vs file-extension mismatch (e.g. photo.jpg that is actually MZ PE or ELF!)
+  if (format.isExecutable && !format.isLnk && BENIGN_MEDIA_DOC_EXTS.has(ext) && !isSystemTrustedPath) {
+    matchedLayers.push("FormatMismatch");
+    registerHit(
+      "HEUR-FMT-001",
+      "Heuristic/Masquerade.FakeExtension",
+      "Trojan",
+      "Masquerade",
+      "Header vs Extension Integrity Check",
+      78,
+      "YARA_HEADER_EXT_MISMATCH",
+      [`FAKE_EXTENSION:${ext}`, `ACTUAL_FORMAT:${format.format}`]
+    );
+  }
+
+  // 4c2. ELF32/ELF64 & Mach-O Deep Binary Segment Security Analysis
+  const elfInfo = format.isElf ? parseElfInfo(buf) : null;
+  const machoInfo = format.isMachO ? parseMachOInfo(buf) : null;
+  if (elfInfo && !isSystemTrustedPath) {
+    if (elfInfo.rwx_segments > 0) {
+      matchedLayers.push("ELF-Segments");
+      registerHit(
+        "HEUR-ELF-002",
+        "Heuristic/ELF.RWX_Segment",
+        "Rootkit",
+        "MemoryInjection",
+        "ELF Program Header Security Analyzer",
+        62,
+        "YARA_ELF_RWX_SEGMENT",
+        [`ELF_RWX_SEGMENTS:${elfInfo.rwx_segments}`, `ARCH:${elfInfo.machine}`]
+      );
+    }
+    if (elfInfo.suspicious_sections.length > 0) {
+      matchedLayers.push("ELF-Packer");
+      registerHit(
+        "HEUR-ELF-003",
+        "Heuristic/ELF.PackedSection",
+        "Packer",
+        "Packer",
+        "ELF Section Packer Analyzer",
+        55,
+        "YARA_ELF_PACKED_BINARY",
+        elfInfo.suspicious_sections.map((s) => `PACKER_SEC:${s}`)
+      );
+    }
+    if (elfInfo.high_entropy_load_segments > 0) {
+      matchedLayers.push("ELF-Entropy");
+      registerHit(
+        "HEUR-ELF-001",
+        "Heuristic/ELF.HighEntropyLoadSegment",
+        "Packer",
+        "Packer",
+        "ELF Segment Entropy Analyzer",
+        52,
+        "YARA_ELF_ENCRYPTED_LOAD",
+        [`HIGH_ENT_LOAD:${elfInfo.high_entropy_load_segments}`, `ENTROPY:${entropy}`]
+      );
+    }
+  }
+
+  // 4d. PE Deep Structural & Section Entropy Analysis
+  let peSections: PeSectionInfo[] = [];
+  if (format.isPe) {
+    peSections = parsePeSections(buf);
+    const combinedPeLower = `${latin1Lower}\n${utf16Lower}`;
+    const matchedPeApis = PE_INJECTION_APIS.filter((api) => combinedPeLower.includes(api.toLowerCase()));
+    const matchedAntiDebug = PE_ANTIDEBUG_APIS.filter((api) => combinedPeLower.includes(api.toLowerCase()));
+    const matchedStealerApis = PE_STEALER_APIS.filter((api) => combinedPeLower.includes(api.toLowerCase()));
+    const rwxSections = peSections.filter((s) => s.rwx);
+    const packerSections = peSections.filter((s) => s.suspicious_packer_name);
+    const highEntSections = peSections.filter((s) => s.executable && s.entropy >= 7.35 && s.raw_size >= 1024);
+
+    if (matchedPeApis.length >= 2) {
+      matchedLayers.push("PE-Imports");
+      registerHit(
+        "HEUR-PE-001",
+        "Heuristic/PE.ProcessInjection",
+        "Trojan",
+        "ProcessInjection",
+        "PE Import & Injection Heuristic",
+        65,
+        "YARA_PE_HOLLOWING_INJECTOR",
+        [...matchedPeApis.map((a) => `API:${a}`), `ENTROPY:${entropy}/8.0`]
+      );
+    }
+    if (matchedStealerApis.length >= 3 && !isSystemTrustedPath) {
+      matchedLayers.push("PE-Imports");
+      registerHit(
+        "HEUR-PE-002",
+        "Heuristic/PE.InfoStealerCluster",
+        "InfoStealer",
+        "CredentialAccess",
+        "PE Stealer API Cluster Heuristic",
+        62,
+        "YARA_PE_STEALER_CLUSTER",
+        matchedStealerApis.map((a) => `STEALER_API:${a}`)
+      );
+    }
+    if (!isSystemTrustedPath && (rwxSections.length > 0 || packerSections.length > 0 || highEntSections.length > 0)) {
+      matchedLayers.push("PE-Sections");
+      const pts = (rwxSections.length > 0 ? 35 : 0) + (packerSections.length > 0 ? 35 : 0) + (highEntSections.length > 0 ? 30 : 0);
+      if (pts >= 35) {
+        registerHit(
+          "HEUR-PE-003",
+          "Heuristic/PE.PackedRWXSection",
+          "Packer",
+          "PackedExecutable",
+          "PE Section Entropy & Permissions Check",
+          Math.min(72, pts),
+          "YARA_PE_PACKED_RWX",
+          [
+            ...rwxSections.map((s) => `RWX_SEC:${s.name}`),
+            ...packerSections.map((s) => `PACKER_SEC:${s.name}`),
+            ...highEntSections.map((s) => `HIGH_ENT_SEC:${s.name}(${s.entropy})`),
+          ]
+        );
+      }
+    }
+    if (!isSystemTrustedPath && matchedAntiDebug.length >= 3) {
+      matchedLayers.push("AntiAnalysis");
+      registerHit(
+        "HEUR-PE-004",
+        "Heuristic/PE.AntiDebugEvasion",
+        "Loader",
+        "Evasion",
+        "Anti-Analysis API Cluster Check",
+        38,
+        "YARA_ANTI_DEBUG_EVASION",
+        matchedAntiDebug.map((a) => `ANTIDBG:${a}`)
+      );
+    }
+  }
+
+  // 4e. Windows Shortcut (.LNK) Dropper Check (classic USB worm vector)
+  if (format.isLnk || ext === ".lnk") {
+    const lnkCombined = `${latin1Lower}\n${utf16Lower}`;
+    const lolbins = ["powershell", "cmd.exe", "mshta", "wscript", "cscript", "rundll32", "regsvr32", "bitsadmin", "certutil"].filter((b) =>
+      lnkCombined.includes(b)
+    );
+    if (lolbins.length > 0) {
+      matchedLayers.push("LNK-Parser");
+      registerHit(
+        "HEUR-USB-002",
+        "Heuristic/USB.MaliciousLNK",
+        "USBWorm",
+        "LnkDropper",
+        "Windows Shortcut (LNK) Target Inspection",
+        82,
+        "YARA_LNK_LOLBIN_LAUNCHER",
+        lolbins.map((b) => `LNK_TARGET:${b}`)
+      );
+    }
+  }
+
+  // 4f. USB AutoRun.inf Inspection
+  if (baseName.toLowerCase() === "autorun.inf") {
+    const hasOpen = /\b(open|shellexecute|shell\\.*\\command)\s*=/i.test(latin1Content);
+    if (hasOpen) {
+      matchedLayers.push("AutoRun-Check");
+      registerHit(
+        "HEUR-USB-001",
+        "Heuristic/USB.AutoRunLauncher",
+        "USBWorm",
+        "AutoRun",
+        "Removable Drive AutoRun.inf Parser",
+        74,
+        "YARA_USB_AUTORUN_DROPPER",
+        ["AUTORUN_EXEC_DIRECTIVE", `FILE:${baseName}`]
+      );
+    }
+  }
+
+  // 4g. PDF Structural Exploit Inspection (even though PDF is marked isBenignCompressed)
+  if (format.isPdf) {
+    const pdfSample = latin1Content.slice(0, 256 * 1024);
+    const hasJs = /\/(JavaScript|JS)\b/.test(pdfSample);
+    const hasAuto = /\/(OpenAction|AA)\b/.test(pdfSample);
+    const hasLaunch = /\/(Launch|EmbeddedFile)\b/.test(pdfSample);
+    if ((hasJs && hasAuto) || (hasLaunch && hasAuto) || (hasJs && hasLaunch)) {
+      matchedLayers.push("PDF-Structure");
+      registerHit(
+        "HEUR-PDF-001",
+        "Heuristic/PDF.ActiveExploit",
+        "Exploit",
+        "DocumentExploit",
+        "PDF Active Object & Action Parser",
+        72,
+        "YARA_PDF_EXPLOIT_CONTAINER",
+        [
+          ...(hasJs ? ["PDF:/JavaScript"] : []),
+          ...(hasAuto ? ["PDF:/OpenAction"] : []),
+          ...(hasLaunch ? ["PDF:/Launch_or_Embedded"] : []),
+        ]
+      );
+    }
+  }
+
+  // 4h. ZIP / OpenXML Archive Inspection (VBA macro project or disguised executable inside archive)
+  if (format.isZip) {
+    const zipSample = latin1Lower.slice(0, 512 * 1024);
+    const hasVba = zipSample.includes("vbaproject.bin") || zipSample.includes("xl/macrosheets/");
+    const embeddedExecMatch = zipSample.match(/[a-z0-9_.\-]{1,64}\.(exe|scr|bat|vbs|ps1|hta|elf|lnk)\b/);
+    if (hasVba && (ext === ".docm" || ext === ".xlsm" || ext === ".doc" || ext === ".docx" || ext === ".xlsx" || ext === ".zip")) {
+      matchedLayers.push("Archive-Inspector");
+      registerHit(
+        "HEUR-MACRO-001",
+        "Heuristic/Office.EmbeddedVBA",
+        "Macro",
+        "MacroMalware",
+        "OpenXML Archive Structure Inspection",
+        62,
+        "YARA_OFFICE_MACRO_DROPPER",
+        ["ARCHIVE:vbaProject.bin", `EXT:${ext || ".zip"}`]
+      );
+    } else if (embeddedExecMatch && (ext === ".docx" || ext === ".xlsx" || ext === ".pptx" || ext === ".odt")) {
+      matchedLayers.push("Archive-Inspector");
+      registerHit(
+        "HEUR-ARC-001",
+        "Heuristic/Archive.EmbeddedExec",
+        "Trojan",
+        "ArchiveDropper",
+        "Archive Embedded Executable Inspection",
+        70,
+        "YARA_ARCHIVE_EMBEDDED_EXEC",
+        [`EMBEDDED_EXEC:${embeddedExecMatch[0]}`]
+      );
+    }
+  }
+
+  // 4i. Script / Shell Staged Dropper Heuristic (external remote fetch + decode/pipe)
+  if (!format.isBenignCompressed && !format.isElf && buf.length < 512 * 1024) {
+    const hasNet = hasExternalRemoteFetch(latin1Lower);
+    const hasDecodeStage =
+      latin1Lower.includes("base64 -d") ||
+      latin1Lower.includes("base64 --decode") ||
+      latin1Lower.includes("frombase64string") ||
+      latin1Lower.includes("invoke-expression") ||
+      deobfuscatedHits.length > 0;
+    const hasPipeExec = /\|\s*(sh|bash|zsh|dash|python|pwsh)/.test(latin1Lower);
+    if (hasNet && hasDecodeStage && hasPipeExec) {
+      matchedLayers.push("Script-Behavior");
+      registerHit(
+        "HEUR-SCRIPT-001",
+        "Heuristic/Script.StagedDropper",
+        "Dropper",
+        "StagedDropper",
+        "Multi-Stage Dropper Script Analysis",
+        76,
+        "YARA_SCRIPT_OBFUSCATED_STAGER",
+        ["EXTERNAL_FETCH", "BASE64_OR_IEX_STAGE", "PIPE_TO_INTERPRETER"]
+      );
+    } else if (deobfuscatedHits.length > 0) {
+      matchedLayers.push("Deobfuscator");
+      registerHit(
+        "HEUR-SCRIPT-002",
+        "Heuristic/Script.ObfuscatedExec",
+        "Script",
+        "ObfuscatedScript",
+        "Deobfuscation Behavioral Inspection",
+        58,
+        "YARA_SCRIPT_OBFUSCATED_STAGER",
+        deobfuscatedHits.slice(0, 3)
+      );
+    }
+  }
+
+  // 4j. ELF Multi-Signal Heuristic Check (volatile temp packed binary or multi-indicator volatile ELF)
   if (format.isElf && !isSystemTrustedPath) {
     const hasMemfd = latin1Content.includes(fromChunks(["memfd_", "create"]));
     const hasPtrace = latin1Content.includes(fromChunks(["pt", "race"]));
@@ -681,62 +1579,88 @@ export function scanBytesWithEngine(
     const elfSignals = [hasMemfd, hasPtrace, hasLdPreload, inVolatilePath].filter(Boolean).length;
 
     if (elfSignals >= 2 || (entropy >= 7.8 && buf.length > 2048)) {
+      matchedLayers.push("ELF-Structure");
       const reasons: string[] = [`FORMAT:ELF-${format.elfClass}`, `ENTROPY:${entropy}/8.0`];
       if (hasMemfd) reasons.push("API:memfd_create");
       if (hasPtrace) reasons.push("API:ptrace");
       if (hasLdPreload) reasons.push("ENV:LD_PRELOAD");
       if (inVolatilePath) reasons.push("PATH:TEMP_VOLATILE");
-
-      return {
-        id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        target_path: targetLabel,
-        file_path: targetLabel,
-        is_infected: false,
-        threat_name: entropy >= 7.8 ? "Heuristic/PackedELF.Dropper" : "Heuristic/ELF.MultiIndicator",
-        malware_name: entropy >= 7.8 ? "Heuristic/PackedELF.Dropper" : "Heuristic/ELF.MultiIndicator",
-        rule_matched: "HEUR-ELF-001",
-        detection_method: "ELF Binary Structure & Entropy Inspection",
-        family: "Suspicious",
-        category: entropy >= 7.8 ? "PackedExecutable" : "SuspiciousELF",
-        confidence: elfSignals >= 2 ? "HIGH" : "MEDIUM",
-        entropy,
-        file_size: buf.length,
-        is_quarantined: false,
-        quarantined: false,
-        hash_sha256: sha256,
-        sha256,
-        indicators: reasons,
-        remediation_status: "REVIEW_REQUIRED",
-        scanned_at: Date.now(),
-        status: "suspicious",
-      };
+      registerHit(
+        "HEUR-ELF-001",
+        entropy >= 7.8 ? "Heuristic/PackedELF.Dropper" : "Heuristic/ELF.MultiIndicator",
+        "Suspicious",
+        entropy >= 7.8 ? "PackedExecutable" : "SuspiciousELF",
+        "ELF Binary Structure & Entropy Inspection",
+        elfSignals >= 2 ? 72 : 56,
+        "YARA_LINUX_FILELESS_DROPPER",
+        reasons
+      );
     }
   }
 
-  // 4. Legitimate high-entropy compressed formats (PNG/ZIP/GZIP/PDF/WASM) are CLEAN, never false-positived!
-  return {
-    id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    target_path: targetLabel,
-    file_path: targetLabel,
+  // Return composite verdict if heuristics/YARA triggered
+  const cappedScore = Math.min(100, riskScore);
+  if (cappedScore >= 45 && primaryRule) {
+    const isInfectedComposite =
+      cappedScore >= 90 && (matchedLayers.length >= 2 || yaraRules.length >= 2);
+    return buildAvResult({
+      targetLabel,
+      bufLength: buf.length,
+      sha256,
+      sha1,
+      md5,
+      entropy,
+      format: format.format,
+      status: isInfectedComposite ? "infected" : "suspicious",
+      is_infected: isInfectedComposite,
+      risk_score: cappedScore,
+      threat_name: primaryName,
+      rule_matched: primaryRule,
+      detection_method: primaryMethod,
+      family: primaryFamily,
+      category: primaryCategory,
+      confidence: cappedScore >= 70 ? "HIGH" : "MEDIUM",
+      indicators: indicators.length > 0 ? indicators : [`FORMAT:${format.format}`, `ENTROPY:${entropy}/8.0`],
+      matched_layers: matchedLayers.length > 0 ? matchedLayers : ["Heuristic"],
+      yara_rules: yaraRules,
+      deobfuscated_hits: deobfuscatedHits,
+      pe_sections: peSections.slice(0, 12),
+      elf_info: elfInfo,
+      macho_info: machoInfo,
+      remediation_status: isInfectedComposite ? "UNREMEDIATED" : "REVIEW_REQUIRED",
+      remediation_advice: isInfectedComposite
+        ? "Multiple independent detection layers confirmed malicious behavior. Quarantine immediately."
+        : "Flagged by heuristic/structural engine. Quarantine if unrecognized or whitelist if verified safe.",
+    });
+  }
+
+  // Clean result (verified benign compressed images/archives/OS files pass cleanly)
+  return buildAvResult({
+    targetLabel,
+    bufLength: buf.length,
+    sha256,
+    sha1,
+    md5,
+    entropy,
+    format: format.format,
+    status: "clean",
     is_infected: false,
+    risk_score: Math.min(15, cappedScore),
     rule_matched: format.isBenignCompressed
-      ? `CLEAN (${format.format} verified · ${VIRUS_SIGNATURES.length} signatures checked)`
-      : `CLEAN (${VIRUS_SIGNATURES.length} signatures checked)`,
-    detection_method: "Deep Byte, Magic Header & Hash Verification",
+      ? `CLEAN (${format.format} verified · ${VIRUS_SIGNATURES.length} sigs · 8 layers)`
+      : `CLEAN (${VIRUS_SIGNATURES.length} sigs · 8 layers checked)`,
+    detection_method: "8-Layer Hash, Signature, Wide-String, XOR/Multi-Pass Deobfuscator, PE/ELF/Mach-O & YARA Engine",
     family: "Benign",
     category: format.isBenignCompressed ? "CompressedVerified" : "Clean",
     confidence: "HIGH",
-    entropy,
-    file_size: buf.length,
-    is_quarantined: false,
-    quarantined: false,
-    hash_sha256: sha256,
-    sha256,
-    indicators: [`FORMAT:${format.format}`, `SHA256:${sha256.substring(0, 12)}...`, `ENTROPY:${entropy}`],
+    indicators: [`FORMAT:${format.format}`, `SHA256:${sha256.slice(0, 12)}...`, `ENTROPY:${entropy}`],
+    matched_layers: ["HashIntel", "SignatureDB", "Deobfuscator", "XorDecoder", "Structure"],
+    pe_sections: peSections.slice(0, 8),
+    elf_info: elfInfo,
+    macho_info: machoInfo,
     remediation_status: "CLEAN",
-    scanned_at: Date.now(),
-    status: "clean",
-  };
+    remediation_advice: "No threats detected across all 8 analysis layers.",
+  });
 }
 
 export const BROWSER_NAMES = new Set(["firefox", "firefox-bin", "firefox-esr", "chromium", "chromium-browser", "chrome", "brave", "msedge", "opera", "vivaldi"]);
@@ -978,8 +1902,6 @@ export function evaluateProcessRules(
     !DEV_TOOLCHAIN_PROCS.has(childName) &&
     (
       /(ld_preload|dyld_insert_libraries)=\/(dev\/shm|tmp\/\.|var\/tmp\/)/.test(cmdStr) ||
-      (cmdStr.includes("nsenter") && cmdStr.includes("--target 1")) ||
-      cmdStr.includes("notify_on_release") ||
       (cmdStr.includes("certutil") && cmdStr.includes("-urlcache") && /https?:\/\//.test(cmdStr)) ||
       (cmdStr.includes("mshta") && (/https?:\/\//.test(cmdStr) || cmdStr.includes("javascript:"))) ||
       (cmdStr.includes("rundll32") && cmdStr.includes("javascript:")) ||
@@ -1022,6 +1944,89 @@ export function evaluateProcessRules(
       mitre_technique: "Boot or Logon Autostart Execution (T1547)",
       flags: ["PERSISTENCE_OR_PHISH_DROP", "P2_HIGH"],
       factors: [{ name: "Persistence / Credential Trap", impact: 72, desc: "Drops/executes external payload into autostart or phishing prompt" }],
+    };
+  }
+  // P1 CRITICAL: Enterprise Server / Container Escape / Kubernetes / ESXi / Rootkit rules
+  else if (
+    (cmdStr.includes("nsenter") && cmdStr.includes("--target") && cmdStr.includes("1")) ||
+    (cmdStr.includes("docker.sock") && (cmdStr.includes("curl") || cmdStr.includes("containers/create"))) ||
+    cmdStr.includes("release_agent") && cmdStr.includes("notify_on_release")
+  ) {
+    detected = {
+      rule: "SRV-001",
+      confidence: "high",
+      risk_score: 96,
+      severity: "critical",
+      reason: `Container escape attempt detected in '${p.name}' (PID ${p.pid}).`,
+      mitre_tactic: "Privilege Escalation",
+      mitre_technique: "Escape to Host (T1611)",
+      flags: ["CONTAINER_ESCAPE", "P1_CRITICAL"],
+      factors: [{ name: "Container Host Escape", impact: 92, desc: cmdStr.slice(0, 110) }],
+    };
+  } else if (
+    (childName === "esxcli" && cmdStr.includes("vm process kill")) ||
+    (childName === "etcdctl" && cmdStr.includes("/registry/secrets")) ||
+    (childName === "kubectl" && cmdStr.includes("get secrets") && (cmdStr.includes("--all-namespaces") || cmdStr.includes(" -a ")))
+  ) {
+    const isEsxi = childName === "esxcli";
+    detected = {
+      rule: isEsxi ? "SRV-002" : "SRV-003",
+      confidence: "high",
+      risk_score: isEsxi ? 95 : 88,
+      severity: "critical",
+      reason: isEsxi
+        ? `ESXi hypervisor forced VM termination detected in '${p.name}' (ransomware pattern).`
+        : `Bulk Kubernetes/etcd secret extraction detected in '${p.name}' (PID ${p.pid}).`,
+      mitre_tactic: isEsxi ? "Impact" : "Credential Access",
+      mitre_technique: isEsxi ? "Service Stop (T1489)" : "Container & Orchestration Secrets (T1552.007)",
+      flags: [isEsxi ? "ESXI_RANSOM_KILL" : "K8S_SECRET_DUMP", "P1_CRITICAL"],
+      factors: [{ name: isEsxi ? "Hypervisor Ransomware Prep" : "Cluster Secret Loot", impact: 85, desc: cmdStr.slice(0, 100) }],
+    };
+  } else if (
+    (cmdStr.includes("/etc/ld.so.preload") && !["dpkg", "apt", "rpm", "yum", "dnf"].includes(childName)) ||
+    (childName === "bpftool" && cmdStr.includes("prog load")) ||
+    (childName === "insmod" && SUSPICIOUS_PATHS.some((m) => cmdStr.includes(m)))
+  ) {
+    detected = {
+      rule: "SRV-004",
+      confidence: "high",
+      risk_score: 94,
+      severity: "critical",
+      reason: `Kernel/loader rootkit tampering detected in '${p.name}' (PID ${p.pid}).`,
+      mitre_tactic: "Defense Evasion",
+      mitre_technique: "Rootkit (T1014)",
+      flags: ["ROOTKIT_TAMPER", "P1_CRITICAL"],
+      factors: [{ name: "Kernel / Linker Hijack", impact: 90, desc: cmdStr.slice(0, 100) }],
+    };
+  } else if (
+    cmdStr.includes("169.254.169.254/latest/meta-data/iam") ||
+    cmdStr.includes("metadata.google.internal/computemetadata/v1/instance/service-accounts")
+  ) {
+    detected = {
+      rule: "SRV-005",
+      confidence: "high",
+      risk_score: 90,
+      severity: "critical",
+      reason: `Cloud instance metadata credential harvesting detected in '${p.name}' (PID ${p.pid}).`,
+      mitre_tactic: "Credential Access",
+      mitre_technique: "Cloud Instance Metadata API (T1552.005)",
+      flags: ["CLOUD_IMDS_THEFT", "P1_CRITICAL"],
+      factors: [{ name: "IMDS Token Access", impact: 84, desc: cmdStr.slice(0, 100) }],
+    };
+  } else if (
+    cmdStr.includes("${jndi:ldap://") ||
+    cmdStr.includes("${jndi:rmi://")
+  ) {
+    detected = {
+      rule: "SRV-006",
+      confidence: "high",
+      risk_score: 97,
+      severity: "critical",
+      reason: `Log4Shell JNDI remote exploit string observed in '${p.name}' (PID ${p.pid}).`,
+      mitre_tactic: "Initial Access",
+      mitre_technique: "Exploit Public-Facing Application (T1190)",
+      flags: ["LOG4SHELL_RCE", "P1_CRITICAL"],
+      factors: [{ name: "JNDI Exploit Vector", impact: 95, desc: cmdStr.slice(0, 100) }],
     };
   }
   // P2 HIGH: Deleted executable ONLY if residing inside /tmp, /dev/shm, or /var/tmp (never normal OS/app updates or AppImage mounts)
@@ -1825,3 +2830,1452 @@ export function analyzeUrlOrLink(
   };
 }
 
+// -------------------------------------------------------------
+// Release Update Helpers (Semver + Platform Asset Selection)
+// -------------------------------------------------------------
+export interface ReleaseAssetLike {
+  name: string;
+  browser_download_url: string;
+  size?: number;
+}
+
+export interface SelectedReleaseAssets {
+  download_url?: string;
+  download_asset_name?: string;
+  checksums_url?: string;
+}
+
+function parseSemverParts(version: string): [number, number, number] | null {
+  const cleaned = String(version || "")
+    .trim()
+    .replace(/^v/i, "")
+    .split(/[-+]/)[0];
+  const m = cleaned.match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+/** Returns > 0 if a > b, < 0 if a < b, 0 if equal (or unparseable fallback). */
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
+
+export function isSafeGithubDownloadUrl(rawUrl: string | undefined | null): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase();
+    return (
+      h === "github.com" ||
+      h === "objects.githubusercontent.com" ||
+      h === "release-assets.githubusercontent.com"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Selects the best official package from the 7 clean release targets plus SHA256SUMS.txt. */
+export function selectReleaseAssetForPlatform(
+  assets: ReleaseAssetLike[],
+  platform: string,
+  arch: string
+): SelectedReleaseAssets {
+  const safeAssets = (assets || []).filter(
+    (a) => a && typeof a.name === "string" && isSafeGithubDownloadUrl(a.browser_download_url)
+  );
+  const checksumAsset = safeAssets.find((a) => a.name.toLowerCase() === "sha256sums.txt");
+
+  const plat = String(platform || "").toLowerCase();
+  const a = String(arch || "").toLowerCase();
+  const isArm = a === "arm64" || a === "aarch64";
+  const is32 = a === "ia32" || a === "x86" || a === "i686";
+
+  const pickByPatterns = (patterns: RegExp[]): ReleaseAssetLike | undefined => {
+    for (const re of patterns) {
+      const hit = safeAssets.find((asset) => re.test(asset.name));
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
+  let chosen: ReleaseAssetLike | undefined;
+  if (plat === "darwin" || plat === "macos") {
+    chosen = pickByPatterns([
+      /universal.*\.dmg$/i,
+      isArm ? /(arm64|aarch64).*\.dmg$/i : /(x86_64|amd64|x64).*\.dmg$/i,
+      /\.dmg$/i,
+    ]);
+  } else if (plat === "win32" || plat === "windows") {
+    if (is32) {
+      chosen = pickByPatterns([
+        /(win32|x86|i686).*\.(exe|msi|zip)$/i,
+        /\.(exe|msi)$/i,
+      ]);
+    } else {
+      chosen = pickByPatterns([
+        /(win64|x64|x86_64|amd64).*\.(exe|msi)$/i,
+        /(win64|x64|x86_64|amd64).*\.zip$/i,
+        /\.(exe|msi)$/i,
+      ]);
+    }
+  } else {
+    // Linux: prefer AppImage for cross-distro compatibility, then .deb / .rpm / Arch pkg
+    chosen = pickByPatterns([
+      /\.AppImage$/i,
+      /\.deb$/i,
+      /\.rpm$/i,
+      /\.pkg\.tar\.zst$/i,
+    ]);
+  }
+
+  return {
+    download_url: chosen?.browser_download_url,
+    download_asset_name: chosen?.name,
+    checksums_url: checksumAsset?.browser_download_url,
+  };
+}
+
+// -------------------------------------------------------------
+// Alert Notification Gate (Deduplication, Cooldown & Rate Cap)
+// -------------------------------------------------------------
+export interface NotificationGateOptions {
+  cooldownMs?: number;
+  minGapMs?: number;
+  windowMs?: number;
+  maxPerWindow?: number;
+  startupGraceMs?: number;
+  maxKeys?: number;
+  allowedSeverities?: string[];
+  now?: number;
+}
+
+export interface NotificationGateDecision {
+  allowed: boolean;
+  reason?: "disabled" | "startup_grace" | "low_severity" | "duplicate_cooldown" | "min_gap" | "rate_limit";
+  suppressedCount: number;
+}
+
+export class NotificationGate {
+  private readonly cooldownMs: number;
+  private readonly minGapMs: number;
+  private readonly windowMs: number;
+  private readonly maxPerWindow: number;
+  private readonly startupGraceMs: number;
+  private readonly maxKeys: number;
+  private readonly allowedSeverities: Set<string>;
+  private readonly startedAt: number;
+  private lastKeyTs = new Map<string, number>();
+  private recentEmitTs: number[] = [];
+  private suppressedSinceEmit = 0;
+
+  constructor(opts: NotificationGateOptions = {}) {
+    this.cooldownMs = opts.cooldownMs ?? 5 * 60 * 1000;
+    this.minGapMs = opts.minGapMs ?? 12 * 1000;
+    this.windowMs = opts.windowMs ?? 60 * 1000;
+    this.maxPerWindow = opts.maxPerWindow ?? 3;
+    this.startupGraceMs = opts.startupGraceMs ?? 10 * 1000;
+    this.maxKeys = opts.maxKeys ?? 512;
+    this.allowedSeverities = new Set(
+      (opts.allowedSeverities ?? ["high", "critical"]).map((s) => s.toLowerCase())
+    );
+    this.startedAt = opts.now ?? Date.now();
+  }
+
+  evaluate(
+    key: string,
+    severity: string,
+    enabled = true,
+    now = Date.now()
+  ): NotificationGateDecision {
+    if (!enabled) {
+      return { allowed: false, reason: "disabled", suppressedCount: 0 };
+    }
+    if (now - this.startedAt < this.startupGraceMs) {
+      this.suppressedSinceEmit += 1;
+      return { allowed: false, reason: "startup_grace", suppressedCount: this.suppressedSinceEmit };
+    }
+    const sev = String(severity || "").toLowerCase();
+    if (!this.allowedSeverities.has(sev)) {
+      return { allowed: false, reason: "low_severity", suppressedCount: 0 };
+    }
+
+    const normKey = String(key || "unknown").slice(0, 180);
+    const prevKey = this.lastKeyTs.get(normKey);
+    if (prevKey !== undefined && now - prevKey < this.cooldownMs) {
+      this.suppressedSinceEmit += 1;
+      return {
+        allowed: false,
+        reason: "duplicate_cooldown",
+        suppressedCount: this.suppressedSinceEmit,
+      };
+    }
+
+    this.recentEmitTs = this.recentEmitTs.filter((t) => now - t < this.windowMs);
+    const lastAny = this.recentEmitTs[this.recentEmitTs.length - 1];
+    if (lastAny !== undefined && now - lastAny < this.minGapMs) {
+      this.suppressedSinceEmit += 1;
+      return { allowed: false, reason: "min_gap", suppressedCount: this.suppressedSinceEmit };
+    }
+    if (this.recentEmitTs.length >= this.maxPerWindow) {
+      this.suppressedSinceEmit += 1;
+      return { allowed: false, reason: "rate_limit", suppressedCount: this.suppressedSinceEmit };
+    }
+
+    // Bound memory usage of cooldown map
+    if (this.lastKeyTs.size >= this.maxKeys) {
+      for (const [k, ts] of this.lastKeyTs.entries()) {
+        if (now - ts >= this.cooldownMs) this.lastKeyTs.delete(k);
+      }
+      if (this.lastKeyTs.size >= this.maxKeys) {
+        const oldestKey = this.lastKeyTs.keys().next().value;
+        if (oldestKey !== undefined) this.lastKeyTs.delete(oldestKey);
+      }
+    }
+
+    this.lastKeyTs.set(normKey, now);
+    this.recentEmitTs.push(now);
+    const suppressed = this.suppressedSinceEmit;
+    this.suppressedSinceEmit = 0;
+    return { allowed: true, suppressedCount: suppressed };
+  }
+}
+
+// -------------------------------------------------------------
+// Incident Journal Deduplication & Compaction Helpers
+// -------------------------------------------------------------
+export const DEFAULT_INCIDENT_DEDUP_COOLDOWN_MS = 10 * 60 * 1000;
+export const MAX_STORED_INCIDENTS = 300;
+
+export function parseIncidentTs(ts: unknown): number {
+  if (typeof ts === "number" && Number.isFinite(ts)) return ts;
+  if (typeof ts === "string" && ts.trim()) {
+    const asNum = Number(ts);
+    if (Number.isFinite(asNum) && asNum > 1_000_000_000) return asNum;
+    const parsed = Date.parse(ts);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+export function incidentDedupKey(inc: Record<string, any> | null | undefined): string {
+  const rule = String(inc?.rule || "INC").trim().toUpperCase();
+  const proc = String(inc?.process || "unknown").trim().toLowerCase();
+  const pid = Number(inc?.pid) || 0;
+  return `${rule}:${proc}:${pid}`;
+}
+
+export function upsertDeduplicatedIncident<T extends Record<string, any>>(
+  list: T[],
+  incoming: T,
+  opts: { cooldownMs?: number; maxItems?: number } = {}
+): { list: T[]; deduplicated: boolean; item: T } {
+  const cooldownMs = opts.cooldownMs ?? DEFAULT_INCIDENT_DEDUP_COOLDOWN_MS;
+  const maxItems = opts.maxItems ?? MAX_STORED_INCIDENTS;
+  const key = incidentDedupKey(incoming);
+  const incomingTs = parseIncidentTs(incoming.ts) || Date.now();
+  const incomingCount = Math.max(1, Number(incoming.occurrence_count) || 1);
+
+  const matchIdx = list.findIndex((existing) => {
+    if (!existing || existing.resolved) return false;
+    if (incidentDedupKey(existing) !== key) return false;
+    const existingTs = parseIncidentTs(existing.ts);
+    if (existingTs === 0) return true;
+    return Math.abs(incomingTs - existingTs) < cooldownMs;
+  });
+
+  if (matchIdx !== -1 && !incoming.resolved) {
+    const existing = list[matchIdx];
+    const prevCount = Math.max(1, Number(existing.occurrence_count) || 1);
+    const existingScore = Number(existing.risk_score) || 0;
+    const incomingScore = Number(incoming.risk_score) || 0;
+    const keepIncomingMeta = incomingScore >= existingScore;
+    const merged: T = {
+      ...existing,
+      ...(keepIncomingMeta
+        ? {
+            risk_score: incomingScore || existingScore,
+            severity: incoming.severity || existing.severity,
+            reason: incoming.reason || existing.reason,
+          }
+        : {}),
+      ts: parseIncidentTs(existing.ts) >= incomingTs ? existing.ts : incoming.ts,
+      occurrence_count: prevCount + incomingCount,
+    };
+    const next = list.filter((_, idx) => idx !== matchIdx);
+    return {
+      list: [merged, ...next].slice(0, maxItems),
+      deduplicated: true,
+      item: merged,
+    };
+  }
+
+  const normalized = {
+    ...incoming,
+    occurrence_count: incomingCount,
+  } as T;
+  const filtered = incoming.id ? list.filter((item) => item?.id !== incoming.id) : list;
+  return {
+    list: [normalized, ...filtered].slice(0, maxItems),
+    deduplicated: false,
+    item: normalized,
+  };
+}
+
+export function compactIncidentList<T extends Record<string, any>>(
+  list: T[],
+  cooldownMs = DEFAULT_INCIDENT_DEDUP_COOLDOWN_MS,
+  maxItems = MAX_STORED_INCIDENTS
+): T[] {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  // Sort oldest-first so upsert folds duplicates into newest-first order
+  const ordered = [...list]
+    .filter((item) => item && typeof item === "object")
+    .sort((a, b) => parseIncidentTs(a.ts) - parseIncidentTs(b.ts));
+
+  let acc: T[] = [];
+  for (const item of ordered) {
+    const res = upsertDeduplicatedIncident(acc, item, { cooldownMs, maxItems });
+    acc = res.list;
+  }
+  return acc;
+}
+
+// -------------------------------------------------------------
+// Connected Devices & Removable Media Security Helpers
+// -------------------------------------------------------------
+export interface ConnectedDevice {
+  id: string;
+  name: string;
+  label: string;
+  device_path: string;
+  mount_point: string | null;
+  bus: "USB" | "Thunderbolt" | "SD/MMC" | "NVMe" | "SATA" | "Network" | "Virtual" | "External" | "Unknown";
+  vendor: string;
+  model: string;
+  serial: string;
+  fstype: string;
+  size: string;
+  removable: boolean;
+  hotplug: boolean;
+  readonly: boolean;
+  noexec: boolean;
+  nosuid: boolean;
+  is_system_mount: boolean;
+  risk_level: "LOW" | "MEDIUM" | "HIGH";
+  risk_reasons: string[];
+  last_scan_ts?: number | null;
+  last_scan_status?: "unscanned" | "clean" | "suspicious" | "infected";
+  last_infected_count?: number;
+  last_suspicious_count?: number;
+  last_files_scanned?: number;
+}
+
+export function isProtectedSystemMount(mountPoint: string | null | undefined): boolean {
+  if (!mountPoint) return false;
+  const m = mountPoint.trim().replace(/\\/g, "/");
+  if (m === "/" || m === "/boot" || m === "/boot/efi" || m === "/home" || m === "/usr" || m === "/var" || m === "/etc" || m === "/opt" || m === "/sys" || m === "/proc" || m === "/dev" || m === "/run") {
+    return true;
+  }
+  if (/^[a-zA-Z]:\/?$/.test(m) && m.toLowerCase().startsWith("c:")) {
+    return true;
+  }
+  return false;
+}
+
+export function isSuspiciousDeviceFilename(fileName: string): { suspicious: boolean; reasons: string[] } {
+  const base = path.basename(fileName || "");
+  const lower = base.toLowerCase();
+  const ext = path.extname(lower);
+  const reasons: string[] = [];
+
+  if (lower === "autorun.inf") reasons.push("AUTORUN_INF_FILE");
+  if (base.includes("\u202e") || base.includes("\u202d")) reasons.push("UNICODE_RTLO_SPOOF");
+  if (DOUBLE_EXT_MASQUERADES.some((m) => lower.endsWith(m))) reasons.push("DOUBLE_EXTENSION_MASQUERADE");
+  const HIDDEN_EXEC_SCRIPT_EXTS = new Set([".sh", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".jse", ".wsf", ".hta", ".py", ".rb", ".pl", ".lnk"]);
+  if (base.startsWith(".") && (EXEC_EXTENSIONS.has(ext) || HIDDEN_EXEC_SCRIPT_EXTS.has(ext))) {
+    reasons.push("HIDDEN_EXECUTABLE");
+  }
+  if (ext === ".lnk" || ext === ".scr" || ext === ".pif" || ext === ".hta" || ext === ".vbs" || ext === ".jse" || ext === ".wsf") {
+    reasons.push(`HIGH_RISK_EXT:${ext}`);
+  }
+  if (/^(recycler|\$recycle\.bin|system volume information)/i.test(fileName.replace(/\\/g, "/"))) {
+    if (EXEC_EXTENSIONS.has(ext) || HIDDEN_EXEC_SCRIPT_EXTS.has(ext)) reasons.push("HIDDEN_SYSTEM_DIR_EXEC");
+  }
+  return { suspicious: reasons.length > 0, reasons };
+}
+
+export function classifyDeviceRisk(input: {
+  bus: ConnectedDevice["bus"];
+  removable: boolean;
+  hotplug: boolean;
+  mount_point: string | null;
+  readonly: boolean;
+  noexec: boolean;
+  nosuid: boolean;
+  fstype: string;
+}): { risk_level: "LOW" | "MEDIUM" | "HIGH"; risk_reasons: string[] } {
+  const reasons: string[] = [];
+  let score = 0;
+  const fsLow = (input.fstype || "").toLowerCase();
+  const isRemovableMedia = input.removable || input.hotplug || input.bus === "USB" || input.bus === "SD/MMC" || input.bus === "Thunderbolt";
+
+  if (isRemovableMedia) {
+    score += 25;
+    reasons.push("Removable/external hardware interface");
+  }
+  if (isRemovableMedia && !input.readonly && !input.noexec && input.mount_point) {
+    score += 30;
+    reasons.push("Mounted executable & writable (missing noexec)");
+  }
+  if (isRemovableMedia && !input.nosuid && input.mount_point) {
+    score += 10;
+    reasons.push("Missing nosuid mount hardening");
+  }
+  if (["vfat", "fat32", "exfat", "ntfs", "fuseblk"].includes(fsLow) && isRemovableMedia) {
+    score += 15;
+    reasons.push(`Cross-OS filesystem (${input.fstype}) — check autorun/LNK worms`);
+  }
+  if (input.bus === "Network") {
+    score += 25;
+    reasons.push("Network-attached share — lateral movement exposure");
+  }
+
+  const risk_level: "LOW" | "MEDIUM" | "HIGH" =
+    score >= 55 ? "HIGH" : score >= 25 ? "MEDIUM" : "LOW";
+  if (reasons.length === 0) reasons.push("Internal storage volume");
+  return { risk_level, risk_reasons: reasons };
+}
+
+export function parseProcMounts(rawMounts: string): Array<{
+  device: string;
+  mount_point: string;
+  fstype: string;
+  options: string[];
+}> {
+  if (!rawMounts) return [];
+  const out: Array<{ device: string; mount_point: string; fstype: string; options: string[] }> = [];
+  for (const line of rawMounts.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 4) continue;
+    const [device, rawMount, fstype, rawOpts] = parts;
+    const mount_point = rawMount.replace(/\\040/g, " ");
+    const options = rawOpts.split(",").map((o) => o.trim().toLowerCase()).filter(Boolean);
+    out.push({ device, mount_point, fstype, options });
+  }
+  return out;
+}
+
+function normalizeBus(tran: string | null | undefined, devPath: string, fstype: string): ConnectedDevice["bus"] {
+  const t = String(tran || "").toLowerCase();
+  const fsLow = String(fstype || "").toLowerCase();
+  if (["cifs", "smb", "smbfs", "nfs", "nfs4", "sshfs", "fuse.sshfs", "davfs"].includes(fsLow)) return "Network";
+  if (t.includes("usb")) return "USB";
+  if (t.includes("thunderbolt")) return "Thunderbolt";
+  if (t.includes("mmc") || t.includes("sd") || devPath.includes("mmcblk")) return "SD/MMC";
+  if (t.includes("nvme") || devPath.includes("nvme")) return "NVMe";
+  if (t.includes("sata") || t.includes("ata") || t.includes("sas")) return "SATA";
+  if (devPath.includes("/loop") || devPath.includes("/zram") || devPath.includes("/dm-")) return "Virtual";
+  return "Unknown";
+}
+
+export function parseLsblkDevices(rawJson: string, rawMounts = ""): ConnectedDevice[] {
+  if (!rawJson || !rawJson.trim()) return [];
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return [];
+  }
+  const mounts = parseProcMounts(rawMounts);
+  const mountMap = new Map(mounts.map((m) => [m.mount_point, m]));
+  const devices: ConnectedDevice[] = [];
+
+  const visit = (node: any, parentTran?: string | null, parentMeta?: any) => {
+    if (!node || typeof node !== "object") return;
+    const type = String(node.type || "").toLowerCase();
+    const tran = node.tran || parentTran || "";
+    const children: any[] = Array.isArray(node.children) ? node.children : [];
+
+    // Include leaf partitions/disks with filesystem or mountpoint, or removable unmounted disks
+    const hasMount = Boolean(node.mountpoint);
+    const hasFs = Boolean(node.fstype);
+    const removable = Boolean(node.rm === true || node.rm === 1 || node.rm === "1" || parentMeta?.removable);
+    const hotplug = Boolean(node.hotplug === true || node.hotplug === 1 || node.hotplug === "1" || parentMeta?.hotplug);
+    const devPath = String(node.path || (node.name ? `/dev/${node.name}` : ""));
+    const bus = normalizeBus(tran, devPath, node.fstype || "");
+
+    const skipVirtual = bus === "Virtual" && !hasMount;
+    const isRelevantLeaf =
+      !skipVirtual &&
+      type !== "loop" &&
+      type !== "rom" &&
+      (hasMount || (hasFs && type !== "disk") || (children.length === 0 && (removable || bus === "USB" || bus === "SD/MMC")));
+
+    if (isRelevantLeaf) {
+      const mountPoint = node.mountpoint ? String(node.mountpoint) : null;
+      const mInfo = mountPoint ? mountMap.get(mountPoint) : undefined;
+      const opts = mInfo?.options || [];
+      const readonly = opts.includes("ro") || Boolean(node.ro === true || node.ro === 1);
+      const noexec = opts.includes("noexec");
+      const nosuid = opts.includes("nosuid");
+      const fstype = String(node.fstype || mInfo?.fstype || "unknown");
+      const risk = classifyDeviceRisk({
+        bus,
+        removable,
+        hotplug,
+        mount_point: mountPoint,
+        readonly,
+        noexec,
+        nosuid,
+        fstype,
+      });
+      const label = String(node.label || parentMeta?.model || node.model || node.name || "Storage Volume").trim();
+      devices.push({
+        id: `dev-${String(node.name || devPath).replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+        name: String(node.name || path.basename(devPath)),
+        label,
+        device_path: devPath,
+        mount_point: mountPoint,
+        bus,
+        vendor: String(node.vendor || parentMeta?.vendor || "").trim() || "Generic",
+        model: String(node.model || parentMeta?.model || "").trim() || label,
+        serial: String(node.serial || parentMeta?.serial || "").trim() || "—",
+        fstype,
+        size: String(node.size || "—"),
+        removable,
+        hotplug,
+        readonly,
+        noexec,
+        nosuid,
+        is_system_mount: isProtectedSystemMount(mountPoint),
+        risk_level: risk.risk_level,
+        risk_reasons: risk.risk_reasons,
+        last_scan_ts: null,
+        last_scan_status: "unscanned",
+        last_infected_count: 0,
+        last_suspicious_count: 0,
+        last_files_scanned: 0,
+      });
+    }
+
+    const nextParentMeta = {
+      removable,
+      hotplug,
+      vendor: node.vendor || parentMeta?.vendor,
+      model: node.model || parentMeta?.model,
+      serial: node.serial || parentMeta?.serial,
+    };
+    for (const child of children) {
+      visit(child, tran, nextParentMeta);
+    }
+  };
+
+  const list = Array.isArray(parsed.blockdevices) ? parsed.blockdevices : [];
+  for (const dev of list) visit(dev);
+  return devices;
+}
+
+// -------------------------------------------------------------
+// Enterprise Server / Datacenter Analytics:
+//   - DGA & DNS Tunneling Entropy Analyzer
+//   - C2 Beaconing Periodicity / Jitter Analyzer
+//   - MITRE ATT&CK Kill-Chain Correlator
+//   - Bounded O(1) LRU File Scan Cache
+//   - High-Throughput O(1) Indexed IncidentEngine
+// -------------------------------------------------------------
+
+export function calculateDomainEntropy(domain: string): number {
+  const clean = String(domain || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!clean) return 0;
+  const freq = new Map<string, number>();
+  for (const ch of clean) freq.set(ch, (freq.get(ch) || 0) + 1);
+  let h = 0;
+  for (const count of freq.values()) {
+    const p = count / clean.length;
+    h -= p * Math.log2(p);
+  }
+  return Number(h.toFixed(3));
+}
+
+export interface DnsAnalysisVerdict {
+  domain: string;
+  entropy: number;
+  label_count: number;
+  longest_label: number;
+  is_dga: boolean;
+  is_tunnel: boolean;
+  risk_score: number;
+  reasons: string[];
+}
+
+export function analyzeDnsDomain(rawDomain: string): DnsAnalysisVerdict {
+  const domain = String(rawDomain || "").trim().toLowerCase().replace(/\.$/, "");
+  const labels = domain.split(".").filter(Boolean);
+  const longestLabel = labels.reduce((m, l) => Math.max(m, l.length), 0);
+  const subLabel = labels.length >= 3 ? labels.slice(0, -2).join(".") : labels[0] || "";
+  const entropy = calculateDomainEntropy(subLabel);
+  const digitRatio = subLabel.length > 0 ? (subLabel.match(/\d/g)?.length || 0) / subLabel.length : 0;
+  const reasons: string[] = [];
+  let riskScore = 0;
+  let isDga = false;
+  let isTunnel = false;
+
+  const isTrustedSuffix =
+    domain.endsWith(".arpa") ||
+    domain.endsWith(".cloudfront.net") ||
+    domain.endsWith(".amazonaws.com") ||
+    domain.endsWith(".googleapis.com") ||
+    domain.endsWith(".githubusercontent.com") ||
+    domain.endsWith(".akamaiedge.net");
+
+  if (!isTrustedSuffix) {
+    if (longestLabel >= 38 || (labels.length >= 4 && domain.length >= 68)) {
+      isTunnel = true;
+      riskScore += 55;
+      reasons.push(`DNS_TUNNEL_LENGTH(max=${longestLabel},total=${domain.length})`);
+    }
+    if (subLabel.length >= 14 && entropy >= 3.85) {
+      isDga = true;
+      riskScore += 50;
+      reasons.push(`DGA_HIGH_ENTROPY(${entropy})`);
+    }
+    if (subLabel.length >= 16 && digitRatio >= 0.35) {
+      isDga = true;
+      riskScore += 25;
+      reasons.push(`DGA_DIGIT_RATIO(${(digitRatio * 100).toFixed(0)}%)`);
+    }
+    if (/(^[0-9a-f]{24,}\.)/i.test(domain)) {
+      isTunnel = true;
+      riskScore += 40;
+      reasons.push("HEX_ENCODED_SUBDOMAIN");
+    }
+  }
+
+  return {
+    domain,
+    entropy,
+    label_count: labels.length,
+    longest_label: longestLabel,
+    is_dga: isDga,
+    is_tunnel: isTunnel,
+    risk_score: Math.min(100, riskScore),
+    reasons,
+  };
+}
+
+export interface BeaconAnalysisVerdict {
+  is_beacon: boolean;
+  sample_count: number;
+  mean_interval_ms: number;
+  std_dev_ms: number;
+  jitter_cv: number;
+  confidence: number;
+}
+
+export function analyzeBeaconTiming(timestampsMs: number[]): BeaconAnalysisVerdict {
+  if (!Array.isArray(timestampsMs) || timestampsMs.length < 5) {
+    return { is_beacon: false, sample_count: timestampsMs?.length || 0, mean_interval_ms: 0, std_dev_ms: 0, jitter_cv: 1, confidence: 0 };
+  }
+  const sorted = [...timestampsMs].filter((t) => Number.isFinite(t)).sort((a, b) => a - b);
+  const intervals: number[] = [];
+  for (let i = 1; i < sorted.length; i++) {
+    const delta = sorted[i] - sorted[i - 1];
+    if (delta > 0) intervals.push(delta);
+  }
+  if (intervals.length < 4) {
+    return { is_beacon: false, sample_count: sorted.length, mean_interval_ms: 0, std_dev_ms: 0, jitter_cv: 1, confidence: 0 };
+  }
+  const mean = intervals.reduce((a, b) => a + b, 0) / intervals.length;
+  const variance = intervals.reduce((a, b) => a + (b - mean) ** 2, 0) / intervals.length;
+  const stdDev = Math.sqrt(variance);
+  const cv = mean > 0 ? stdDev / mean : 1;
+  // Regular periodic callbacks >= 1s and <= 15m with low jitter (cv <= 0.18) indicate C2 beaconing
+  const isBeacon = mean >= 1000 && mean <= 15 * 60 * 1000 && cv <= 0.18;
+  const confidence = isBeacon ? Math.min(99, Math.round((1 - cv / 0.25) * 80 + Math.min(intervals.length, 10) * 2)) : 0;
+
+  return {
+    is_beacon: isBeacon,
+    sample_count: sorted.length,
+    mean_interval_ms: Math.round(mean),
+    std_dev_ms: Math.round(stdDev),
+    jitter_cv: Number(cv.toFixed(4)),
+    confidence,
+  };
+}
+
+export function mapRuleToMitreTactic(rule: string, kind = ""): string {
+  const r = String(rule || "").toUpperCase();
+  const k = String(kind || "").toLowerCase();
+  if (r.startsWith("SRV-006") || r.startsWith("AV-112") || r.startsWith("AV-113") || r.startsWith("AV-114")) return "Initial Access";
+  if (r.startsWith("SRV-001") || r.startsWith("PAR-010")) return "Privilege Escalation";
+  if (r.startsWith("ARG-003") || r.startsWith("SRV-003") || r.startsWith("SRV-005") || r.startsWith("AV-022") || r.startsWith("AV-027")) return "Credential Access";
+  if (r.startsWith("PAR-015") || r.startsWith("SRV-002") || r.startsWith("AV-004") || r.startsWith("AV-005") || r.startsWith("AV-050")) return "Impact";
+  if (r.startsWith("PAR-012") || r.startsWith("NET-001") || r.startsWith("NET-002") || k.includes("c2")) return "Command and Control";
+  if (r.startsWith("NET-007") || r.startsWith("NET-003")) return "Lateral Movement";
+  if (r.startsWith("SRV-004") || r.startsWith("PAR-005") || r.startsWith("HEUR-")) return "Defense Evasion";
+  if (r.startsWith("AV-") || k === "malware_detection") return "Execution";
+  if (r.startsWith("CANARY") || k === "honeytoken_trip") return "Discovery";
+  return "Execution";
+}
+
+export interface CorrelatedChain {
+  key: string;
+  process: string;
+  pid: number;
+  tactics: string[];
+  rules: string[];
+  incident_count: number;
+  max_risk: number;
+  chain_score: number;
+  is_multistage: boolean;
+}
+
+export function correlateIncidentChain(incidents: Array<Record<string, any>>): CorrelatedChain[] {
+  const groups = new Map<string, { process: string; pid: number; tactics: Set<string>; rules: Set<string>; count: number; maxRisk: number }>();
+  for (const inc of incidents) {
+    if (!inc || inc.resolved) continue;
+    const proc = String(inc.process || "unknown").toLowerCase();
+    const pid = Number(inc.pid) || 0;
+    const key = pid > 0 ? `${proc}:${pid}` : proc;
+    let g = groups.get(key);
+    if (!g) {
+      g = { process: String(inc.process || "unknown"), pid, tactics: new Set(), rules: new Set(), count: 0, maxRisk: 0 };
+      groups.set(key, g);
+    }
+    g.tactics.add(String(inc.mitre_tactic || mapRuleToMitreTactic(inc.rule, inc.kind)));
+    if (inc.rule) g.rules.add(String(inc.rule));
+    g.count += Math.max(1, Number(inc.occurrence_count) || 1);
+    g.maxRisk = Math.max(g.maxRisk, Number(inc.risk_score) || 0);
+  }
+  const out: CorrelatedChain[] = [];
+  for (const [key, g] of groups.entries()) {
+    const tacticList = Array.from(g.tactics);
+    const isMulti = tacticList.length >= 2;
+    const chainScore = Math.min(100, g.maxRisk + (tacticList.length - 1) * 12);
+    out.push({
+      key,
+      process: g.process,
+      pid: g.pid,
+      tactics: tacticList,
+      rules: Array.from(g.rules),
+      incident_count: g.count,
+      max_risk: g.maxRisk,
+      chain_score: chainScore,
+      is_multistage: isMulti,
+    });
+  }
+  return out.sort((a, b) => b.chain_score - a.chain_score || b.incident_count - a.incident_count);
+}
+
+export class LruScanCache<V = any> {
+  private readonly map = new Map<string, { val: V; ts: number }>();
+  public hits = 0;
+  public misses = 0;
+
+  constructor(private readonly maxEntries = 2048, private readonly ttlMs = 15 * 60 * 1000) {}
+
+  get(key: string, now = Date.now()): V | undefined {
+    const entry = this.map.get(key);
+    if (!entry) {
+      this.misses++;
+      return undefined;
+    }
+    if (now - entry.ts > this.ttlMs) {
+      this.map.delete(key);
+      this.misses++;
+      return undefined;
+    }
+    // Refresh recency in O(1)
+    this.map.delete(key);
+    this.map.set(key, entry);
+    this.hits++;
+    return entry.val;
+  }
+
+  set(key: string, val: V, now = Date.now()): void {
+    if (this.map.has(key)) this.map.delete(key);
+    this.map.set(key, { val, ts: now });
+    if (this.map.size > this.maxEntries) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey !== undefined) this.map.delete(oldestKey);
+    }
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.hits = 0;
+    this.misses = 0;
+  }
+
+  size(): number {
+    return this.map.size;
+  }
+}
+
+export class IncidentEngine<T extends Record<string, any> = Record<string, any>> {
+  private items: T[] = [];
+  private dedupIndex = new Map<string, number>();
+  private idIndex = new Map<string, number>();
+  private readonly cooldownMs: number;
+  private readonly maxItems: number;
+  private readonly stormMaxPerSec: number;
+  private stormWindowSec = 0;
+  private stormCount = 0;
+  public droppedByStorm = 0;
+
+  constructor(opts: { cooldownMs?: number; maxItems?: number; stormMaxPerSec?: number; initial?: T[] } = {}) {
+    this.cooldownMs = opts.cooldownMs ?? DEFAULT_INCIDENT_DEDUP_COOLDOWN_MS;
+    this.maxItems = opts.maxItems ?? 300;
+    this.stormMaxPerSec = opts.stormMaxPerSec ?? 250;
+    if (opts.initial && opts.initial.length > 0) {
+      this.replaceAll(compactIncidentList(opts.initial, this.cooldownMs, this.maxItems));
+    }
+  }
+
+  private rebuildIndexes(): void {
+    this.dedupIndex.clear();
+    this.idIndex.clear();
+    for (let i = 0; i < this.items.length; i++) {
+      const it = this.items[i];
+      if (it.id) this.idIndex.set(String(it.id), i);
+      if (!it.resolved) {
+        const k = incidentDedupKey(it);
+        if (!this.dedupIndex.has(k)) this.dedupIndex.set(k, i);
+      }
+    }
+  }
+
+  replaceAll(next: T[]): void {
+    this.items = next.slice(0, this.maxItems);
+    this.rebuildIndexes();
+  }
+
+  getAll(): T[] {
+    return this.items;
+  }
+
+  countOpen(): number {
+    let n = 0;
+    for (const it of this.items) if (!it.resolved) n++;
+    return n;
+  }
+
+  upsert(incoming: T, now = Date.now()): { item: T; deduplicated: boolean; stormLimited: boolean } {
+    const key = incidentDedupKey(incoming);
+    const incTs = parseIncidentTs(incoming.ts) || now;
+
+    // Fast O(1) dedup path — checked BEFORE storm circuit breaker so repeats always coalesce cleanly
+    if (!incoming.resolved) {
+      const idx = this.dedupIndex.get(key);
+      if (idx !== undefined && idx < this.items.length) {
+        const existing = this.items[idx];
+        const exTs = parseIncidentTs(existing.ts);
+        if (!existing.resolved && incidentDedupKey(existing) === key && (exTs === 0 || Math.abs(incTs - exTs) < this.cooldownMs)) {
+          const prevOcc = Math.max(1, Number(existing.occurrence_count) || 1);
+          const addOcc = Math.max(1, Number(incoming.occurrence_count) || 1);
+          const mergedRisk = Math.max(Number(existing.risk_score) || 0, Number(incoming.risk_score) || 0);
+          const merged = {
+            ...existing,
+            risk_score: mergedRisk,
+            severity: mergedRisk >= 90 ? "critical" : mergedRisk >= 70 ? "high" : existing.severity,
+            ts: incoming.ts || existing.ts,
+            last_seen_ts: incTs,
+            first_seen_ts: existing.first_seen_ts || exTs || incTs,
+            occurrence_count: prevOcc + addOcc,
+          } as T;
+          this.items[idx] = merged;
+          return { item: merged, deduplicated: true, stormLimited: false };
+        }
+      }
+    }
+
+    // Adaptive storm circuit breaker limits only brand-new distinct incidents per second
+    const sec = Math.floor(now / 1000);
+    if (sec !== this.stormWindowSec) {
+      this.stormWindowSec = sec;
+      this.stormCount = 0;
+    }
+    this.stormCount++;
+    if (this.stormCount > this.stormMaxPerSec) {
+      this.droppedByStorm++;
+      return { item: incoming, deduplicated: true, stormLimited: true };
+    }
+
+    const inserted = {
+      ...incoming,
+      mitre_tactic: incoming.mitre_tactic || mapRuleToMitreTactic(incoming.rule, incoming.kind),
+      occurrence_count: Math.max(1, Number(incoming.occurrence_count) || 1),
+      first_seen_ts: incTs,
+      last_seen_ts: incTs,
+    } as T;
+
+    this.items.unshift(inserted);
+    if (this.items.length > this.maxItems) {
+      this.items.length = this.maxItems;
+    }
+    this.rebuildIndexes();
+    return { item: inserted, deduplicated: false, stormLimited: false };
+  }
+
+  resolve(id: string): boolean {
+    const idx = this.idIndex.get(id);
+    if (idx === undefined || !this.items[idx]) return false;
+    this.items[idx] = { ...this.items[idx], resolved: true };
+    this.dedupIndex.delete(incidentDedupKey(this.items[idx]));
+    return true;
+  }
+
+  resolveAll(): number {
+    let changed = 0;
+    for (let i = 0; i < this.items.length; i++) {
+      if (!this.items[i].resolved) {
+        this.items[i] = { ...this.items[i], resolved: true };
+        changed++;
+      }
+    }
+    this.dedupIndex.clear();
+    return changed;
+  }
+
+  clear(): number {
+    const prev = this.items.length;
+    this.items = [];
+    this.dedupIndex.clear();
+    this.idIndex.clear();
+    return prev;
+  }
+}
+
+// -------------------------------------------------------------
+// Deterministic Semantic Versioning Policy (MAJOR.MINOR.PATCH)
+// -------------------------------------------------------------
+export type VersionBumpKind = "major" | "minor" | "patch";
+export type ChangeCategory =
+  | "architecture_break"
+  | "ipc_protocol_change"
+  | "cluster_mode"
+  | "new_detection_layer"
+  | "new_rule_family"
+  | "new_module"
+  | "auto_update_feature"
+  | "signature_update"
+  | "false_positive_tuning"
+  | "bug_fix"
+  | "performance_opt";
+
+export const APP_VERSION_BASE = "1.3.1";
+export const ENGINE_VERSION_BASE = "6.1.0-ENTERPRISE";
+export const SIGNATURE_DB_VERSION = "2026.12.25.1-ENT";
+
+export const VERSION_POLICY = {
+  format: "MAJOR.MINOR.PATCH",
+  app_version: APP_VERSION_BASE,
+  engine_version: ENGINE_VERSION_BASE,
+  signature_db_version: SIGNATURE_DB_VERSION,
+  rules: {
+    major: {
+      digit: "X.0.0",
+      meaning: "Breaking architectural generation, IPC schema break, or datacenter cluster/multi-node migration.",
+      examples: ["architecture_break", "ipc_protocol_change", "cluster_mode"],
+    },
+    minor: {
+      digit: "0.Y.0",
+      meaning: "Backward-compatible new feature, detection layer, rule category, binary parser, or updater capability.",
+      examples: ["new_detection_layer", "new_rule_family", "new_module", "auto_update_feature"],
+    },
+    patch: {
+      digit: "0.0.Z",
+      meaning: "Bug fixes, settings fixes, signature DB updates, cross-OS false-positive tuning, and performance optimizations.",
+      examples: ["signature_update", "false_positive_tuning", "bug_fix", "performance_opt"],
+    },
+  },
+  roadmap_stage: "Stage 1: Hardened Single-Host Endpoint & Server Engine (Datacenter Ready Core)",
+  next_major_target: "2.0.0 App / 7.0.0 Engine — Multi-Node Datacenter Fleet Control Plane",
+} as const;
+
+export function classifyChangeToBump(category: ChangeCategory): VersionBumpKind {
+  switch (category) {
+    case "architecture_break":
+    case "ipc_protocol_change":
+    case "cluster_mode":
+      return "major";
+    case "new_detection_layer":
+    case "new_rule_family":
+    case "new_module":
+    case "auto_update_feature":
+      return "minor";
+    case "signature_update":
+    case "false_positive_tuning":
+    case "bug_fix":
+    case "performance_opt":
+    default:
+      return "patch";
+  }
+}
+
+export function bumpSemver(version: string, kind: VersionBumpKind): string {
+  const clean = String(version || "0.0.0").trim().replace(/^v/i, "");
+  const match = clean.match(/^(\d+)\.(\d+)\.(\d+)(.*)$/);
+  if (!match) return version;
+  let maj = Number(match[1]);
+  let min = Number(match[2]);
+  let pat = Number(match[3]);
+  const suffix = match[4] || "";
+  if (kind === "major") {
+    maj += 1;
+    min = 0;
+    pat = 0;
+  } else if (kind === "minor") {
+    min += 1;
+    pat = 0;
+  } else {
+    pat += 1;
+  }
+  return `${maj}.${min}.${pat}${suffix}`;
+}
+
+// -------------------------------------------------------------
+// Cross-Platform Auto-Update Verification & Install Plan Engine
+// -------------------------------------------------------------
+export type UpdateChannel = "stable" | "lts" | "canary";
+
+export interface AutoUpdatePolicy {
+  auto_update_enabled: boolean;
+  auto_apply_updates: boolean;
+  channel: UpdateChannel;
+  check_interval_hours: number;
+}
+
+export const DEFAULT_AUTO_UPDATE_POLICY: AutoUpdatePolicy = {
+  auto_update_enabled: true,
+  auto_apply_updates: false,
+  channel: "stable",
+  check_interval_hours: 6,
+};
+
+export function parseSha256Sums(content: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const lines = String(content || "").split(/\r?\n/);
+  for (const line of lines) {
+    const m = line.trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (m) {
+      map.set(path.basename(m[2].trim()), m[1].toLowerCase());
+    }
+  }
+  return map;
+}
+
+export function verifyBufferSha256(buf: Buffer, expectedHex: string): { ok: boolean; actual: string; expected: string } {
+  const actual = crypto.createHash("sha256").update(buf).digest("hex").toLowerCase();
+  const expected = String(expectedHex || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expected)) {
+    return { ok: false, actual, expected };
+  }
+  const aBuf = Buffer.from(actual, "hex");
+  const eBuf = Buffer.from(expected, "hex");
+  const ok = aBuf.length === eBuf.length && crypto.timingSafeEqual(aBuf, eBuf);
+  return { ok, actual, expected };
+}
+
+export interface PlatformInstallPlan {
+  platform: string;
+  arch: string;
+  package_kind: "appimage" | "deb" | "rpm" | "pacman" | "nsis" | "dmg" | "manual";
+  requires_elevation: boolean;
+  atomic_replace: boolean;
+  command: string;
+  steps: string[];
+}
+
+export function planPlatformUpdateInstall(
+  platform: string,
+  arch: string,
+  assetName: string,
+  downloadedPath: string
+): PlatformInstallPlan {
+  const lower = String(assetName || "").toLowerCase();
+  const safePath = downloadedPath || `<downloads>/${assetName || "aegis-update"}`;
+
+  if (platform === "win32") {
+    return {
+      platform,
+      arch,
+      package_kind: "nsis",
+      requires_elevation: true,
+      atomic_replace: false,
+      command: `"${safePath}" /S /R`,
+      steps: [
+        "Verify SHA-256 checksum against SHA256SUMS.txt.",
+        "Run signed NSIS installer silently (/S) to replace binaries.",
+        "Restart Aegis-Guard background service.",
+      ],
+    };
+  }
+  if (platform === "darwin") {
+    return {
+      platform,
+      arch,
+      package_kind: "dmg",
+      requires_elevation: false,
+      atomic_replace: true,
+      command: `hdiutil attach "${safePath}" -nobrowse && ditto /Volumes/Aegis-Guard/Aegis-Guard.app /Applications/Aegis-Guard.app && hdiutil detach /Volumes/Aegis-Guard`,
+      steps: [
+        "Verify SHA-256 checksum against SHA256SUMS.txt.",
+        "Mount DMG silently and atomically replace /Applications/Aegis-Guard.app.",
+        "Detach volume and relaunch Aegis-Guard.",
+      ],
+    };
+  }
+  if (lower.endsWith(".deb")) {
+    return {
+      platform,
+      arch,
+      package_kind: "deb",
+      requires_elevation: true,
+      atomic_replace: false,
+      command: `sudo dpkg -i "${safePath}"`,
+      steps: ["Verify SHA-256 checksum.", "Upgrade Debian/Ubuntu package with dpkg.", "Restart aegis-guard daemon."],
+    };
+  }
+  if (lower.endsWith(".rpm")) {
+    return {
+      platform,
+      arch,
+      package_kind: "rpm",
+      requires_elevation: true,
+      atomic_replace: false,
+      command: `sudo rpm -Uvh "${safePath}"`,
+      steps: ["Verify SHA-256 checksum.", "Upgrade Fedora/RHEL/CentOS package with rpm.", "Restart aegis-guard daemon."],
+    };
+  }
+  if (lower.endsWith(".pkg.tar.zst")) {
+    return {
+      platform,
+      arch,
+      package_kind: "pacman",
+      requires_elevation: true,
+      atomic_replace: false,
+      command: `sudo pacman -U --noconfirm "${safePath}"`,
+      steps: ["Verify SHA-256 checksum.", "Upgrade Arch package with pacman.", "Restart aegis-guard daemon."],
+    };
+  }
+  if (lower.endsWith(".appimage")) {
+    return {
+      platform,
+      arch,
+      package_kind: "appimage",
+      requires_elevation: false,
+      atomic_replace: true,
+      command: `chmod +x "${safePath}" && mv -f "${safePath}" "$APPIMAGE"`,
+      steps: [
+        "Verify SHA-256 checksum against SHA256SUMS.txt.",
+        "Set executable bit and atomically replace current AppImage.",
+        "Relaunch Aegis-Guard with zero data loss.",
+      ],
+    };
+  }
+  return {
+    platform,
+    arch,
+    package_kind: "manual",
+    requires_elevation: false,
+    atomic_replace: false,
+    command: `ls -lh "${safePath}"`,
+    steps: ["Verify SHA-256 checksum against SHA256SUMS.txt.", "Install the release asset for your OS manually."],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Beta Dynamic Rule Pack Engine (YARA-lite & Sigma-lite) + Kernel Sensor Probe
+// Mirrors crates/process-engine/src/rule_pack.rs and kernel_sensor.rs
+// ---------------------------------------------------------------------------
+export interface DynamicRule {
+  id: string;
+  name: string;
+  kind: "yara" | "sigma";
+  severity: string;
+  confidence: string;
+  match_all: boolean;
+  min_hits: number;
+  patterns: string[];
+  description: string;
+  mitre?: string;
+}
+
+export interface DynamicRuleMatch {
+  rule_id: string;
+  rule_name: string;
+  kind: "yara" | "sigma";
+  severity: string;
+  confidence: string;
+  matched_patterns: string[];
+  mitre?: string;
+}
+
+function stripRuleQuotes(raw: string): string {
+  const t = raw.trim();
+  if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) {
+    return t.slice(1, -1);
+  }
+  return t;
+}
+
+export function parseYaraLiteRules(content: string): DynamicRule[] {
+  const rules: DynamicRule[] = [];
+  let inRule = false;
+  let section = "";
+  let name = "";
+  let id = "";
+  let severity = "medium";
+  let confidence = "medium";
+  let description = "";
+  let patterns: string[] = [];
+  let matchAll = false;
+  let minHits = 1;
+
+  const flush = () => {
+    if (name && patterns.length > 0) {
+      rules.push({
+        id: id || `YARA-${name}`,
+        name,
+        kind: "yara",
+        severity,
+        confidence,
+        match_all: matchAll,
+        min_hits: Math.max(1, minHits),
+        patterns: [...patterns],
+        description,
+      });
+    }
+    name = "";
+    id = "";
+    severity = "medium";
+    confidence = "medium";
+    description = "";
+    patterns = [];
+    matchAll = false;
+    minHits = 1;
+  };
+
+  for (const raw of String(content || "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("//")) continue;
+    if (line.startsWith("rule ")) {
+      if (inRule) flush();
+      inRule = true;
+      section = "";
+      name = line.slice(5).split("{")[0].trim();
+      continue;
+    }
+    if (!inRule) continue;
+    if (line === "}") {
+      flush();
+      inRule = false;
+      section = "";
+      continue;
+    }
+    if (line === "meta:") { section = "meta"; continue; }
+    if (line === "strings:") { section = "strings"; continue; }
+    if (line === "condition:") { section = "condition"; continue; }
+
+    if (section === "meta") {
+      const idx = line.indexOf("=");
+      if (idx > 0) {
+        const k = line.slice(0, idx).trim();
+        const v = stripRuleQuotes(line.slice(idx + 1));
+        if (k === "id") id = v;
+        else if (k === "severity") severity = v.toLowerCase();
+        else if (k === "confidence") confidence = v.toLowerCase();
+        else if (k === "description") description = v;
+      }
+    } else if (section === "strings") {
+      const idx = line.indexOf("=");
+      if (idx > 0) {
+        const rhs = line.slice(idx + 1).trim();
+        const m = rhs.match(/"([^"]+)"/);
+        if (m && m[1]) patterns.push(m[1].toLowerCase());
+      }
+    } else if (section === "condition") {
+      const lower = line.toLowerCase();
+      if (lower.includes("all of them")) matchAll = true;
+      else {
+        const num = lower.match(/^(\d+)\s+of\s+them/);
+        if (num) minHits = Math.max(1, Number(num[1]));
+      }
+    }
+  }
+  if (inRule) flush();
+  return rules;
+}
+
+export function parseSigmaLiteRules(content: string): DynamicRule[] {
+  const rules: DynamicRule[] = [];
+  let cur: DynamicRule | null = null;
+  let inContains = false;
+
+  for (const raw of String(content || "").split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (trimmed.startsWith("- id:")) {
+      if (cur && cur.patterns.length > 0) rules.push(cur);
+      inContains = false;
+      cur = {
+        id: stripRuleQuotes(trimmed.slice(5)),
+        name: "",
+        kind: "sigma",
+        severity: "medium",
+        confidence: "high",
+        match_all: false,
+        min_hits: 1,
+        patterns: [],
+        description: "",
+      };
+      continue;
+    }
+    if (!cur) continue;
+    if (trimmed.startsWith("title:")) {
+      cur.name = stripRuleQuotes(trimmed.slice(6));
+      cur.description = cur.name;
+      inContains = false;
+    } else if (trimmed.startsWith("level:")) {
+      cur.severity = stripRuleQuotes(trimmed.slice(6)).toLowerCase();
+      inContains = false;
+    } else if (trimmed.startsWith("mitre:")) {
+      cur.mitre = stripRuleQuotes(trimmed.slice(6));
+      inContains = false;
+    } else if (trimmed.startsWith("match:")) {
+      cur.match_all = stripRuleQuotes(trimmed.slice(6)).toLowerCase() === "all";
+      inContains = false;
+    } else if (trimmed === "contains:") {
+      inContains = true;
+    } else if (inContains && trimmed.startsWith("-")) {
+      const pat = stripRuleQuotes(trimmed.slice(1)).toLowerCase();
+      if (pat) cur.patterns.push(pat);
+    } else if (inContains) {
+      inContains = false;
+    }
+  }
+  if (cur && cur.patterns.length > 0) rules.push(cur);
+  return rules;
+}
+
+export function loadRulePacksFromDir(dirPath: string): { rules: DynamicRule[]; files_loaded: number; yara_count: number; sigma_count: number } {
+  const rules: DynamicRule[] = [];
+  let filesLoaded = 0;
+  let yaraCount = 0;
+  let sigmaCount = 0;
+  try {
+    if (!fs.existsSync(dirPath)) return { rules, files_loaded: 0, yara_count: 0, sigma_count: 0 };
+    for (const entry of fs.readdirSync(dirPath)) {
+      const full = path.join(dirPath, entry);
+      if (!fs.statSync(full).isFile()) continue;
+      const lower = entry.toLowerCase();
+      if (lower.endsWith(".yar") || lower.endsWith(".yara")) {
+        const parsed = parseYaraLiteRules(fs.readFileSync(full, "utf8"));
+        rules.push(...parsed);
+        yaraCount += parsed.length;
+        filesLoaded += 1;
+      } else if (lower.endsWith(".sigma.yml") || lower.endsWith(".sigma.yaml")) {
+        const parsed = parseSigmaLiteRules(fs.readFileSync(full, "utf8"));
+        rules.push(...parsed);
+        sigmaCount += parsed.length;
+        filesLoaded += 1;
+      }
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+  return { rules, files_loaded: filesLoaded, yara_count: yaraCount, sigma_count: sigmaCount };
+}
+
+export function evaluateDynamicRules(text: string, rules: DynamicRule[]): DynamicRuleMatch[] {
+  const lower = String(text || "").toLowerCase();
+  const hits: DynamicRuleMatch[] = [];
+  for (const r of rules) {
+    if (!r.patterns.length) continue;
+    const matched = r.patterns.filter((p) => lower.includes(p));
+    const needed = r.match_all ? r.patterns.length : Math.max(1, r.min_hits);
+    if (matched.length >= needed) {
+      hits.push({
+        rule_id: r.id,
+        rule_name: r.name,
+        kind: r.kind,
+        severity: r.severity,
+        confidence: r.confidence,
+        matched_patterns: matched,
+        ...(r.mitre ? { mitre: r.mitre } : {}),
+      });
+    }
+  }
+  return hits;
+}
+
+export function probeBetaKernelSensor(ebpfObjPath = "ebpf/aegis_sensor.bpf.o") {
+  const platform = process.platform;
+  if (platform === "linux") {
+    const btf = fs.existsSync("/sys/kernel/btf/vmlinux");
+    const bpffs = fs.existsSync("/sys/fs/bpf");
+    const artifact = fs.existsSync(ebpfObjPath);
+    const ready = btf && bpffs && artifact;
+    return {
+      active_sensor: ready ? "ebpf_linux" : "proc_fallback",
+      mode: ready ? "eBPF CO-RE ringbuf (beta)" : "/proc user-space fallback",
+      stage: "beta",
+      platform,
+      btf_available: btf,
+      bpffs_mounted: bpffs,
+      ebpf_artifact_present: artifact,
+      fallback_active: !ready,
+      detail: ready
+        ? "CO-RE eBPF artifact detected with BTF & bpffs ready."
+        : `Running safe /proc fallback (btf=${btf}, bpffs=${bpffs}, artifact=${artifact}). Build ebpf/Makefile on Linux kernel >= 5.8.`,
+    };
+  }
+  if (platform === "win32") {
+    return {
+      active_sensor: "etw_windows",
+      mode: "Windows ETW consumer (beta skeleton)",
+      stage: "beta",
+      platform,
+      btf_available: false,
+      bpffs_mounted: false,
+      ebpf_artifact_present: false,
+      fallback_active: true,
+      detail: "ETW Microsoft-Windows-Kernel-Process interface staged for elevated service mode.",
+    };
+  }
+  if (platform === "darwin") {
+    return {
+      active_sensor: "endpoint_security_macos",
+      mode: "macOS EndpointSecurity shim (beta skeleton)",
+      stage: "beta",
+      platform,
+      btf_available: false,
+      bpffs_mounted: false,
+      ebpf_artifact_present: false,
+      fallback_active: true,
+      detail: "EndpointSecurity ES_EVENT_TYPE_NOTIFY_EXEC interface staged; requires Apple entitlement.",
+    };
+  }
+  return {
+    active_sensor: "proc_fallback",
+    mode: "generic fallback",
+    stage: "beta",
+    platform,
+    btf_available: false,
+    bpffs_mounted: false,
+    ebpf_artifact_present: false,
+    fallback_active: true,
+    detail: "Using polling fallback.",
+  };
+}

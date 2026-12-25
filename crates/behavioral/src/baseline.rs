@@ -8,8 +8,8 @@ use tracing::{debug, info};
 use crate::models::{BehaviorAnomaly, ProcessBaseline, ProcessObservation};
 use crate::scorer::score_observation;
 
-const MIN_SAMPLES_FOR_DETECTION: u64 = 30;
-const ANOMALY_Z_THRESHOLD: f64 = 3.5;
+const MIN_SAMPLES_FOR_DETECTION: u64 = 60;
+const ANOMALY_Z_THRESHOLD: f64 = 4.5;
 
 pub struct BehaviorEngine { baselines: RwLock<HashMap<String, ProcessBaseline>>, persist_path: String }
 
@@ -24,19 +24,23 @@ impl BehaviorEngine {
     }
 
     pub fn observe(&self, obs: ProcessObservation) -> Option<BehaviorAnomaly> {
-        let mut baselines = self.baselines.write().unwrap();
+        let mut baselines = self.baselines.write().ok()?;
         let baseline = baselines.entry(obs.name.clone()).or_insert_with(|| ProcessBaseline { name: obs.name.clone(), ..Default::default() });
         let n_before = baseline.sample_count;
-        baseline.update(&obs);
-        if n_before < MIN_SAMPLES_FOR_DETECTION {
+        let result = if n_before >= MIN_SAMPLES_FOR_DETECTION {
+            let (score, cpu_z, mem_z, conn_z, reason) = score_observation(&obs, baseline, ANOMALY_Z_THRESHOLD);
+            if score >= 35.0 {
+                let confidence = if score > 80.0 { "high" } else if score > 55.0 { "medium" } else { "low" };
+                Some(BehaviorAnomaly { pid: obs.pid, name: obs.name.clone(), anomaly_score: score, confidence: confidence.to_string(), reason, cpu_z, mem_z, conn_z, ts: Utc::now().timestamp_millis() })
+            } else {
+                None
+            }
+        } else {
             debug!(name = %obs.name, samples = n_before, needed = MIN_SAMPLES_FOR_DETECTION, "still in learning phase");
-            return None;
-        }
-        let (score, cpu_z, mem_z, conn_z, reason) = score_observation(&obs, baseline, ANOMALY_Z_THRESHOLD);
-        if score > 0.0 {
-            let confidence = if score > 80.0 { "high" } else if score > 50.0 { "medium" } else { "low" };
-            Some(BehaviorAnomaly { pid: obs.pid, name: obs.name, anomaly_score: score, confidence: confidence.to_string(), reason, cpu_z, mem_z, conn_z, ts: Utc::now().timestamp_millis() })
-        } else { None }
+            None
+        };
+        baseline.update(&obs);
+        result
     }
 
     pub fn collect_observation(pid: u32) -> Option<ProcessObservation> {

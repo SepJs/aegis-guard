@@ -1,31 +1,71 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef, memo } from "react";
 import { invoke } from "../lib/ipc/core";
 import { useProcessStore } from "../store/processStore";
 import type { ThreatIncident, Severity } from "../types";
 import ConfidenceBadge from "./ConfidenceBadge";
 import RuleBadge from "./RuleBadge";
 
-type Cat = "all" | "PAR" | "PATH" | "ARG" | "ENV" | "AV" | "CANARY" | "C2";
+type Cat = "all" | "PAR" | "PATH" | "ARG" | "ENV" | "BEH" | "AV" | "CANARY" | "C2";
 const PAGE = 50;
+const CATS: Cat[] = ["all", "PAR", "PATH", "ARG", "ENV", "BEH", "AV", "CANARY", "C2"];
 
 function matchesCategory(inc: ThreatIncident, cat: Cat): boolean {
+  const rule = String(inc.rule || "").toUpperCase();
+  const kind = String(inc.kind || "").toLowerCase();
   if (cat === "all") return true;
-  if (cat === "AV") return inc.rule.startsWith("AV-") || inc.rule.startsWith("HEUR-") || inc.rule.startsWith("IOC-HASH") || inc.kind === "malware_detection";
-  if (cat === "CANARY") return inc.rule.startsWith("CANARY") || inc.kind === "honeytoken_trip";
-  if (cat === "C2") return inc.rule.startsWith("NET-") || inc.rule.startsWith("IOC-") || inc.kind.includes("c2");
-  return inc.rule.startsWith(cat);
+  if (cat === "BEH") return rule.startsWith("BEH-") || kind.includes("behavior") || kind.includes("anomaly");
+  if (cat === "AV") return rule.startsWith("AV-") || rule.startsWith("HEUR-") || rule.startsWith("IOC-HASH") || kind === "malware_detection";
+  if (cat === "CANARY") return rule.startsWith("CANARY") || kind === "honeytoken_trip";
+  if (cat === "C2") return rule.startsWith("NET-") || rule.startsWith("IOC-") || kind.includes("c2");
+  if (cat === "PAR") return rule.startsWith("PAR") || rule.startsWith("SRV-");
+  return rule.startsWith(cat);
+}
+
+function formatSafeTime(ts: string | number | undefined): string {
+  if (ts === undefined || ts === null || ts === "") return "—";
+  const parsed = typeof ts === "number" ? new Date(ts) : new Date(Number.isFinite(Number(ts)) && Number(ts) > 1_000_000_000 ? Number(ts) : ts);
+  if (Number.isNaN(parsed.getTime())) return "—";
+  return parsed.toLocaleTimeString("en-GB", { hour12: false });
+}
+
+function groupIncidents(list: ThreatIncident[]): ThreatIncident[] {
+  const map = new Map<string, ThreatIncident>();
+  const order: string[] = [];
+  for (const inc of list) {
+    if (!inc || typeof inc !== "object") continue;
+    const key = `${inc.resolved ? "R" : "O"}:${String(inc.rule || "INC").toUpperCase()}:${String(inc.process || "unknown").toLowerCase()}:${Number(inc.pid) || 0}`;
+    const incCount = Math.max(1, Number(inc.occurrence_count) || 1);
+    const prev = map.get(key);
+    if (prev) {
+      map.set(key, {
+        ...prev,
+        risk_score: Math.max(Number(prev.risk_score) || 0, Number(inc.risk_score) || 0),
+        occurrence_count: (Number(prev.occurrence_count) || 1) + incCount,
+      });
+    } else {
+      order.push(key);
+      map.set(key, { ...inc, occurrence_count: incCount });
+    }
+  }
+  return order.map((k) => map.get(k)!);
 }
 
 export default function ThreatJournal() {
   const { store, dispatch } = useProcessStore();
   const incidents = store.incidents;
+  const incidentsRef = useRef<ThreatIncident[]>(incidents);
+  incidentsRef.current = incidents;
+
   const [offset, setOffset] = useState(0);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [cat, setCat] = useState<Cat>("all");
   const [severityFilter, setSeverityFilter] = useState<Severity | "all">("all");
   const [exporting, setExporting] = useState(false);
+  const [busyBulk, setBusyBulk] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(PAGE);
 
   const load = useCallback(
     async (off: number) => {
@@ -37,10 +77,11 @@ export default function ThreatJournal() {
           if (off === 0) {
             dispatch({ type: "SET_INCIDENTS", payload: rows });
           } else {
-            const existingIds = new Set(incidents.map((i) => i.id));
+            const current = incidentsRef.current;
+            const existingIds = new Set(current.map((i) => i.id));
             dispatch({
               type: "SET_INCIDENTS",
-              payload: [...incidents, ...rows.filter((r) => !existingIds.has(r.id))],
+              payload: [...current, ...rows.filter((r) => !existingIds.has(r.id))],
             });
           }
           setOffset(off + rows.length);
@@ -49,21 +90,59 @@ export default function ThreatJournal() {
         setErrorMsg(`Failed to load incidents: ${err?.message || String(err)}`);
       }
     },
-    [dispatch, incidents]
+    [dispatch]
   );
 
   useEffect(() => {
     load(0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [load]);
 
-  async function resolve(id: string) {
+  const resolve = useCallback(async (id: string) => {
     setErrorMsg(null);
     try {
       await invoke("resolve_incident", { id });
       dispatch({ type: "RESOLVE_INCIDENT", payload: id });
     } catch (err: any) {
       setErrorMsg(`Failed to dismiss incident: ${err?.message || String(err)}`);
+    }
+  }, [dispatch]);
+
+  const handleToggle = useCallback((id: string) => {
+    setExpanded((v) => (v === id ? null : id));
+  }, []);
+
+  async function resolveAll() {
+    setBusyBulk(true);
+    setErrorMsg(null);
+    try {
+      await invoke("resolve_all_incidents");
+      dispatch({ type: "RESOLVE_ALL_INCIDENTS" });
+      setConfirmClear(false);
+    } catch (err: any) {
+      setErrorMsg(`Failed to resolve all incidents: ${err?.message || String(err)}`);
+    } finally {
+      setBusyBulk(false);
+    }
+  }
+
+  async function clearJournal() {
+    if (!confirmClear) {
+      setConfirmClear(true);
+      return;
+    }
+    setBusyBulk(true);
+    setErrorMsg(null);
+    try {
+      await invoke("clear_incidents");
+      dispatch({ type: "CLEAR_INCIDENTS" });
+      setOffset(0);
+      setHasMore(false);
+      setExpanded(null);
+      setConfirmClear(false);
+    } catch (err: any) {
+      setErrorMsg(`Failed to clear journal: ${err?.message || String(err)}`);
+    } finally {
+      setBusyBulk(false);
     }
   }
 
@@ -89,19 +168,46 @@ export default function ThreatJournal() {
     }
   }
 
-  const cats: Cat[] = ["all", "PAR", "PATH", "ARG", "ENV", "AV", "CANARY", "C2"];
-  const counts: Record<string, number> = { all: incidents.length };
-  cats.slice(1).forEach((c) => {
-    counts[c] = incidents.filter((i) => matchesCategory(i, c)).length;
-  });
+  const groupedAll = useMemo(() => groupIncidents(incidents), [incidents]);
+  const totalOpenRaw = useMemo(() => {
+    let n = 0;
+    for (let i = 0; i < groupedAll.length; i++) if (!groupedAll[i].resolved) n++;
+    return n;
+  }, [groupedAll]);
 
-  const filtered = incidents.filter((i) => {
-    if (severityFilter !== "all" && String(i.severity || "").toLowerCase() !== severityFilter) return false;
-    return matchesCategory(i, cat);
-  });
+  const counts = useMemo(() => {
+    const map: Record<string, number> = { all: groupedAll.length };
+    for (let cIdx = 1; cIdx < CATS.length; cIdx++) map[CATS[cIdx]] = 0;
+    for (let i = 0; i < groupedAll.length; i++) {
+      const inc = groupedAll[i];
+      for (let cIdx = 1; cIdx < CATS.length; cIdx++) {
+        const c = CATS[cIdx];
+        if (matchesCategory(inc, c)) map[c]++;
+      }
+    }
+    return map;
+  }, [groupedAll]);
 
-  const open = filtered.filter((i) => !i.resolved);
-  const closed = filtered.filter((i) => i.resolved);
+  const { filtered, open, closed } = useMemo(() => {
+    const f: ThreatIncident[] = [];
+    const o: ThreatIncident[] = [];
+    const cl: ThreatIncident[] = [];
+    for (let i = 0; i < groupedAll.length; i++) {
+      const inc = groupedAll[i];
+      if (severityFilter !== "all" && String(inc.severity || "").toLowerCase() !== severityFilter) continue;
+      if (!matchesCategory(inc, cat)) continue;
+      f.push(inc);
+      if (inc.resolved) cl.push(inc);
+      else o.push(inc);
+    }
+    return { filtered: f, open: o, closed: cl };
+  }, [groupedAll, cat, severityFilter]);
+
+  const visibleOpen = useMemo(() => open.slice(0, visibleLimit), [open, visibleLimit]);
+  const remainingForClosed = Math.max(0, visibleLimit - visibleOpen.length);
+  const visibleClosed = useMemo(() => closed.slice(0, remainingForClosed), [closed, remainingForClosed]);
+  const hasWindowMore = open.length + closed.length > visibleOpen.length + visibleClosed.length;
+  const cats = CATS;
 
   return (
     <div className="panel" id="threat-journal-panel">
@@ -109,7 +215,25 @@ export default function ThreatJournal() {
         <span className="panel-title">THREAT JOURNAL &amp; INCIDENTS</span>
         {open.length > 0 && <span className="pstat pstat--warn">{open.length} ACTIVE INCIDENTS</span>}
         <span className="pstat">MULTI-TIER EVALUATED</span>
-        <div className="toolbar-right">
+        <div className="toolbar-right" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="sm-btn"
+            onClick={resolveAll}
+            disabled={busyBulk || totalOpenRaw === 0}
+          >
+            RESOLVE ALL
+          </button>
+          <button
+            type="button"
+            className={`sm-btn ${confirmClear ? "sm-btn--active" : ""}`}
+            style={confirmClear ? { borderColor: "var(--red)", color: "var(--redl)" } : undefined}
+            onClick={clearJournal}
+            onBlur={() => setConfirmClear(false)}
+            disabled={busyBulk || incidents.length === 0}
+          >
+            {confirmClear ? "CONFIRM CLEAR?" : "CLEAR JOURNAL"}
+          </button>
           <button type="button" className="sm-btn" onClick={() => doExport("markdown")} disabled={exporting || !incidents.length}>
             EXPORT .MD
           </button>
@@ -159,31 +283,42 @@ export default function ThreatJournal() {
           </div>
         ) : (
           <>
-            {open.map((inc) => (
+            {visibleOpen.map((inc) => (
               <IncCard
                 key={inc.id}
                 inc={inc}
                 expanded={expanded === inc.id}
-                onToggle={() => setExpanded((v) => (v === inc.id ? null : inc.id))}
-                onResolve={() => resolve(inc.id)}
+                onToggle={handleToggle}
+                onResolve={resolve}
               />
             ))}
-            {closed.length > 0 && (
+            {closed.length > 0 && visibleClosed.length > 0 && (
               <>
                 <div className="section-divider">RESOLVED &amp; SUPPRESSED ({closed.length})</div>
-                {closed.map((inc) => (
+                {visibleClosed.map((inc) => (
                   <IncCard
                     key={inc.id}
                     inc={inc}
                     expanded={expanded === inc.id}
-                    onToggle={() => setExpanded((v) => (v === inc.id ? null : inc.id))}
-                    onResolve={() => {}}
+                    onToggle={handleToggle}
+                    onResolve={resolve}
                   />
                 ))}
               </>
             )}
-            {hasMore && (
-              <button type="button" className="load-more" onClick={() => load(offset)}>
+            {(hasWindowMore || hasMore) && (
+              <button
+                type="button"
+                className="load-more"
+                onClick={() => {
+                  if (hasWindowMore) {
+                    setVisibleLimit((v) => v + PAGE);
+                  } else {
+                    setVisibleLimit((v) => v + PAGE);
+                    load(offset);
+                  }
+                }}
+              >
                 LOAD MORE
               </button>
             )}
@@ -194,7 +329,7 @@ export default function ThreatJournal() {
   );
 }
 
-function IncCard({
+const IncCard = memo(function IncCard({
   inc,
   expanded,
   onToggle,
@@ -202,12 +337,14 @@ function IncCard({
 }: {
   inc: ThreatIncident;
   expanded: boolean;
-  onToggle: () => void;
-  onResolve: () => void;
+  onToggle: (id: string) => void;
+  onResolve: (id: string) => void;
 }) {
-  const isCritical = inc.severity === "critical";
-  const isHigh = inc.severity === "high";
-  const isMedium = inc.severity === "medium";
+  const severity = String(inc.severity || "low").toLowerCase();
+  const riskScore = Math.max(0, Math.min(100, Math.round(Number(inc.risk_score) || 0)));
+  const isCritical = severity === "critical";
+  const isHigh = severity === "high";
+  const isMedium = severity === "medium";
 
   const cls = `incident-card ${
     isCritical || isHigh
@@ -217,7 +354,14 @@ function IncCard({
       : "incident-card--low"
   }${inc.resolved ? " incident-card--resolved" : ""}`;
 
-  const ts = new Date(inc.ts).toLocaleTimeString("en-GB", { hour12: false });
+  const ts = formatSafeTime(inc.ts);
+  const cmdline = Array.isArray(inc.cmdline) ? inc.cmdline : [];
+  const ancestors = Array.isArray(inc.ancestors) ? inc.ancestors : [];
+  const flags = Array.isArray(inc.flags) ? inc.flags : [];
+  const factors = Array.isArray(inc.factors) ? inc.factors : [];
+  const movementSteps = Array.isArray(inc.movement_steps) ? inc.movement_steps : [];
+  const digest = typeof inc.digest === "string" && inc.digest.length > 0 ? inc.digest : "";
+  const occCount = Math.max(1, Number(inc.occurrence_count) || 1);
 
   return (
     <div className={cls}>
@@ -225,7 +369,7 @@ function IncCard({
         <button
           type="button"
           aria-expanded={expanded}
-          onClick={onToggle}
+          onClick={() => onToggle(inc.id)}
           style={{
             flex: 1,
             minWidth: 0,
@@ -238,7 +382,7 @@ function IncCard({
           }}
         >
           <div className="card-left">
-            <RuleBadge rule={inc.rule} />
+            <RuleBadge rule={String(inc.rule || "INC")} />
 
             <span
               style={{
@@ -247,28 +391,47 @@ function IncCard({
                 padding: "2px 7px",
                 borderRadius: 3,
                 background:
-                  inc.risk_score >= 90
+                  riskScore >= 90
                     ? "rgba(220,38,38,.2)"
-                    : inc.risk_score >= 70
+                    : riskScore >= 70
                     ? "rgba(234,88,12,.2)"
-                    : inc.risk_score >= 45
+                    : riskScore >= 45
                     ? "rgba(217,119,6,.2)"
                     : "rgba(13,148,136,.2)",
                 color:
-                  inc.risk_score >= 90
+                  riskScore >= 90
                     ? "var(--redl)"
-                    : inc.risk_score >= 70
+                    : riskScore >= 70
                     ? "#fb923c"
-                    : inc.risk_score >= 45
+                    : riskScore >= 45
                     ? "var(--amberl)"
                     : "var(--teall)",
                 border: "1px solid currentColor",
               }}
             >
-              {inc.risk_score}/100 {inc.severity.toUpperCase()}
+              {riskScore}/100 {severity.toUpperCase()}
             </span>
 
-            <span className="card-process">{inc.process}</span>
+            <span className="card-process">{inc.process || "unknown"}</span>
+
+            {occCount > 1 && (
+              <span
+                title={`Deduplicated ${occCount} repeated occurrences`}
+                style={{
+                  fontSize: 10,
+                  fontWeight: 700,
+                  fontFamily: "var(--mono)",
+                  padding: "1px 6px",
+                  borderRadius: 3,
+                  background: "rgba(217,119,6,.2)",
+                  color: "var(--amberl)",
+                  border: "1px solid var(--amberl)",
+                }}
+              >
+                ×{occCount}
+              </span>
+            )}
+
             {inc.virus_name && (
               <span
                 style={{
@@ -284,10 +447,10 @@ function IncCard({
                 VIRUS: {inc.virus_family || "MALWARE"}
               </span>
             )}
-            <ConfidenceBadge confidence={inc.confidence} />
-            {inc.flags && inc.flags.length > 0 && (
+            <ConfidenceBadge confidence={inc.confidence || "medium"} />
+            {flags.length > 0 && (
               <span style={{ fontSize: 10, color: "var(--tx2)", fontFamily: "var(--mono)" }}>
-                {inc.flags[0]}
+                {flags[0]}
               </span>
             )}
           </div>
@@ -299,7 +462,7 @@ function IncCard({
         </button>
 
         {!inc.resolved && (
-          <button type="button" className="resolve-btn" onClick={onResolve}>
+          <button type="button" className="resolve-btn" onClick={() => onResolve(inc.id)}>
             DISMISS
           </button>
         )}
@@ -338,12 +501,12 @@ function IncCard({
             </div>
           )}
 
-          {inc.flags && inc.flags.length > 0 && (
+          {flags.length > 0 && (
             <div style={{ marginBottom: 6, display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
               <span style={{ fontSize: 10, color: "var(--tx2)", fontWeight: 700, letterSpacing: "0.06em" }}>
                 FLAGS:
               </span>
-              {inc.flags.map((fl, fidx) => (
+              {flags.map((fl, fidx) => (
                 <span
                   key={fidx}
                   style={{
@@ -370,7 +533,7 @@ function IncCard({
             </div>
           )}
 
-          <div className="card-reason">{inc.reason}</div>
+          <div className="card-reason">{String(inc.reason || "No additional context recorded.")}</div>
 
           {inc.mitre_technique && (
             <div className="meta-row">
@@ -382,13 +545,13 @@ function IncCard({
             </div>
           )}
 
-          {inc.factors && inc.factors.length > 0 && (
+          {factors.length > 0 && (
             <div style={{ margin: "4px 0" }}>
               <div style={{ fontSize: 10, color: "var(--tx2)", letterSpacing: "0.06em", fontWeight: 700, marginBottom: 4 }}>
                 SCORING FACTORS &amp; HEURISTICS:
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                {inc.factors.map((f, idx) => (
+                {factors.map((f, idx) => (
                   <div
                     key={idx}
                     style={{
@@ -416,13 +579,13 @@ function IncCard({
             </div>
           )}
 
-          {inc.movement_steps && inc.movement_steps.length > 0 && (
+          {movementSteps.length > 0 && (
             <div style={{ margin: "6px 0" }}>
               <div style={{ fontSize: 10, color: "var(--tx2)", letterSpacing: "0.06em", fontWeight: 700, marginBottom: 4 }}>
                 MOVEMENT TIMELINE TRACE:
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                {inc.movement_steps.map((st, sidx) => (
+                {movementSteps.map((st, sidx) => (
                   <div
                     key={sidx}
                     style={{
@@ -436,7 +599,7 @@ function IncCard({
                     }}
                   >
                     <span style={{ color: "var(--tx2)", minWidth: 50 }}>
-                      {new Date(st.ts).toLocaleTimeString("en-GB", { hour12: false })}
+                      {formatSafeTime(st.ts)}
                     </span>
                     <span style={{ color: "var(--vl)", fontWeight: 600, minWidth: 120 }}>{st.event}</span>
                     <span style={{ color: "var(--tx1)", flex: 1 }}>{st.detail}</span>
@@ -455,30 +618,31 @@ function IncCard({
               </code>
             </div>
           )}
-          {inc.cmdline.length > 0 && (
+          {cmdline.length > 0 && (
             <div className="meta-row">
               <span className="meta-label">CMDLINE</span>
-              <code className="meta-code">{inc.cmdline.join(" ")}</code>
+              <code className="meta-code">{cmdline.join(" ")}</code>
             </div>
           )}
           <div className="meta-row">
             <span className="meta-label">PID / PPID</span>
             <span className="meta-val">
-              {inc.pid} / {inc.ppid}
+              {inc.pid ?? 0} / {inc.ppid ?? 0}
             </span>
           </div>
-          {inc.ancestors.length > 0 && (
+          {ancestors.length > 0 && (
             <div className="meta-row">
               <span className="meta-label">ANCESTORS</span>
-              <span className="meta-val">{inc.ancestors.join(" → ")}</span>
+              <span className="meta-val">{ancestors.join(" → ")}</span>
             </div>
           )}
           <div className="meta-row">
             <span className="meta-label">DIGEST</span>
-            <code className="meta-code meta-code--muted">{inc.digest.slice(0, 24)}…</code>
+            <code className="meta-code meta-code--muted">{digest ? `${digest.slice(0, 24)}…` : "—"}</code>
           </div>
         </div>
       )}
     </div>
   );
-}
+});
+

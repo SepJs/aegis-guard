@@ -1,6 +1,6 @@
 {
   "productName": "Aegis-Guard",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "identifier": "io.aegisguard.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -41,7 +41,7 @@
     "copyright": "Copyright © 2026 Aegis-Guard Contributors",
     "category": "Utility",
     "shortDescription": "Real-time endpoint & network defense",
-    "longDescription": "Aegis-Guard is a native endpoint detection and response suite with process lineage monitoring, Shannon entropy forensics, network attack observation, isolated malware sandbox, and cryptographic audit trails.",
+    "longDescription": "Aegis-Guard is a unified endpoint detection, antivirus, connected device guard, and network IDS suite with Rust core engines, Go packet observer, and SHA-256 tamper-proof audit trails.",
     "windows": {
       "certificateThumbprint": null,
       "digestAlgorithm": "sha256",
@@ -59,7 +59,7 @@
         "headerImage": null,
         "sidebarImage": null,
         "startMenuFolder": "Aegis-Guard",
-        "installerHooks": null
+        "installerHooks": "installer/windows-hooks.nsh"
       },
       "wix": {
         "language": "en-US"

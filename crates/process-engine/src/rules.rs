@@ -47,9 +47,18 @@ const BENIGN_DESKTOP_DAEMONS: &[&str] = &[
     "flatpak-dbus-proxy", "flatpak-portal", "snapd", "packagekitd", "fwupd", "upowerd", "udisksd",
     "networkmanager", "wpa_supplicant", "avahi-daemon", "cupsd", "bluetoothd", "thermald",
     "dockerd", "containerd", "containerd-shim", "containerd-shim-runc-v2", "podman", "conmon",
-    "sshd", "cron", "crond", "nix-daemon", "ollama",
+    "sshd", "cron", "crond", "chronyd", "ntpd", "rsyslogd", "nix-daemon", "ollama",
     "code", "codium", "cursor", "electron", "spotify", "discord", "slack", "telegram-desktop",
     "vlc", "gimp", "blender", "obs", "nautilus", "dolphin", "thunar", "konsole", "alacritty", "kitty", "tmux", "screen",
+    // Core Windows OS daemons
+    "svchost", "explorer", "services", "lsass", "csrss", "wininit", "winlogon", "dwm",
+    "smss", "spoolsv", "searchhost", "searchindexer", "taskhostw", "msmpeng", "smartscreen",
+    "onedrive", "conhost", "windowsterminal", "wt", "fontdrvhost",
+    // Core macOS OS daemons
+    "launchd", "kernel_task", "windowserver", "finder", "dock", "mds", "mds_stores",
+    "mdworker", "cfprefsd", "loginwindow", "spotlight", "controlcenter", "notificationcenter",
+    "trustd", "coreaudiod", "coreservicesd", "configd", "fseventsd", "airportd",
+    "diskarbitrationd", "distnoted", "syslogd", "notifyd", "kextd", "opendirectoryd",
 ];
 
 fn is_exempt_proc(child: &ProcInfo, child_name: &str) -> bool {
@@ -70,6 +79,13 @@ fn is_exempt_proc(child: &ProcInfo, child_name: &str) -> bool {
         || exe_lower.starts_with("/snap/")
         || exe_lower.starts_with("/var/lib/flatpak/")
         || exe_lower.starts_with("/nix/store/")
+        || exe_lower.starts_with("/opt/homebrew/")
+        || exe_lower.starts_with("/usr/local/cellar/")
+        || exe_lower.starts_with("/library/developer/")
+        || exe_lower.starts_with("c:\\windows\\syswow64\\")
+        || exe_lower.starts_with("c:\\windows\\winsxs\\")
+        || exe_lower.starts_with("c:\\windows\\microsoft.net\\")
+        || exe_lower.starts_with("c:\\programdata\\microsoft\\")
     {
         return true;
     }
@@ -113,7 +129,8 @@ impl RuleEngine {
         let parent_name = parent.map(|p| p.name.to_lowercase()).unwrap_or_default();
         let ancestors = self.build_ancestors(child.ppid, known);
 
-        // High-confidence first (noise rules PAR-004/006/007/008 suppressed standalone)
+        // High-confidence enterprise server rules (SRV-001..SRV-006) first
+        if let Some(d) = self.eval_server_rules(child, &child_name, &ancestors) { return Some(d); }
         if let Some(d) = self.par_015(child, &child_name, &ancestors) { return Some(d); }
         if let Some(d) = self.par_001(child, &child_name, &parent_name, &parent, &ancestors) { return Some(d); }
         if let Some(d) = self.par_003(&child_name, &parent_name, &parent, &ancestors) { return Some(d); }
@@ -125,6 +142,92 @@ impl RuleEngine {
         if let Some(d) = self.par_005(child, &ancestors) { return Some(d); }
         if let Some(d) = self.par_013(child, &child_name, &ancestors) { return Some(d); }
         if let Some(d) = self.par_014(child, &child_name, &parent_name, &parent, &ancestors) { return Some(d); }
+        None
+    }
+
+    /// SRV-001..SRV-006: Enterprise Linux/datacenter server intrusion & escape rules
+    fn eval_server_rules(&self, child: &ProcInfo, child_name: &str, ancestors: &[u32]) -> Option<AnomalyDetail> {
+        let cmdline = child.cmdline.join(" ").to_lowercase();
+        if cmdline.is_empty() {
+            return None;
+        }
+        // SRV-001: Container escape / host namespace breakout
+        if (cmdline.contains("nsenter") && cmdline.contains("--target 1"))
+            || cmdline.contains("notify_on_release")
+            || cmdline.contains("release_agent")
+        {
+            return Some(AnomalyDetail {
+                rule: "SRV-001".into(),
+                confidence: Confidence::High,
+                priority_tier: "P1".into(),
+                risk_score: 96,
+                reason: format!("Container escape / host namespace breakout attempted by '{}' (pid {}).", child_name, child.pid),
+                parent_exe: None,
+                ancestors: ancestors.to_vec(),
+            });
+        }
+        // SRV-002: Hypervisor / ESXi VM sabotage
+        if cmdline.contains("esxcli vm process kill") || cmdline.contains("vim-cmd vmsvc/power.off") {
+            return Some(AnomalyDetail {
+                rule: "SRV-002".into(),
+                confidence: Confidence::High,
+                priority_tier: "P1".into(),
+                risk_score: 98,
+                reason: format!("Hypervisor / ESXi VM termination command detected in '{}' (pid {}).", child_name, child.pid),
+                parent_exe: None,
+                ancestors: ancestors.to_vec(),
+            });
+        }
+        // SRV-003: LD_PRELOAD / /etc/ld.so.preload rootkit persistence
+        if cmdline.contains("/etc/ld.so.preload") || (cmdline.contains("ld_preload=") && cmdline.contains("/tmp/")) {
+            return Some(AnomalyDetail {
+                rule: "SRV-003".into(),
+                confidence: Confidence::High,
+                priority_tier: "P1".into(),
+                risk_score: 92,
+                reason: format!("Dynamic linker preload tampering detected in '{}' (pid {}).", child_name, child.pid),
+                parent_exe: None,
+                ancestors: ancestors.to_vec(),
+            });
+        }
+        // SRV-004: Cloud metadata IMDS credential theft
+        if cmdline.contains("169.254.169.254") && (cmdline.contains("iam/security-credentials") || cmdline.contains("metadata/identity")) {
+            return Some(AnomalyDetail {
+                rule: "SRV-004".into(),
+                confidence: Confidence::High,
+                priority_tier: "P1".into(),
+                risk_score: 90,
+                reason: format!("Cloud IMDS credential harvesting attempt detected in '{}' (pid {}).", child_name, child.pid),
+                parent_exe: None,
+                ancestors: ancestors.to_vec(),
+            });
+        }
+        // SRV-005: Shadow / SSH authorized_keys / Kubernetes secret harvesting
+        if (cmdline.contains("/etc/shadow") && (cmdline.contains("curl ") || cmdline.contains("nc ") || cmdline.contains("base64")))
+            || cmdline.contains("/var/run/secrets/kubernetes.io/serviceaccount/token")
+        {
+            return Some(AnomalyDetail {
+                rule: "SRV-005".into(),
+                confidence: Confidence::High,
+                priority_tier: "P1".into(),
+                risk_score: 90,
+                reason: format!("Server credential / Kubernetes service-account token access by '{}' (pid {}).", child_name, child.pid),
+                parent_exe: None,
+                ancestors: ancestors.to_vec(),
+            });
+        }
+        // SRV-006: Log4Shell / JNDI exploit payload
+        if cmdline.contains("${jndi:ldap://") || cmdline.contains("${jndi:rmi://") || cmdline.contains("${jndi:dns://") {
+            return Some(AnomalyDetail {
+                rule: "SRV-006".into(),
+                confidence: Confidence::High,
+                priority_tier: "P1".into(),
+                risk_score: 94,
+                reason: format!("Log4Shell / JNDI remote code injection pattern detected in '{}' (pid {}).", child_name, child.pid),
+                parent_exe: None,
+                ancestors: ancestors.to_vec(),
+            });
+        }
         None
     }
 

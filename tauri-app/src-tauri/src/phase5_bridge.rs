@@ -51,7 +51,17 @@ pub async fn start(state: Arc<AppState>, app: AppHandle, data_dir: std::path::Pa
                 ts: Utc.timestamp_millis_opt(ev.ts).single().unwrap_or_else(Utc::now), resolved: false, digest: String::new(),
             };
             if let Ok(j) = st3.journal.lock() {
-                if let Ok(saved) = j.insert_incident(incident) { let _ = app3.emit("anomaly", &saved); }
+                if let Ok(Some(saved)) = j.insert_incident_if_new(incident, 10 * 60 * 1000) {
+                    let notify_on = st3
+                        .settings
+                        .lock()
+                        .map(|s| s.desktop_notifications_enabled)
+                        .unwrap_or(true);
+                    let key = format!("self_protect:{}", saved.rule);
+                    if st3.alert_gate.should_emit(&key, "high", notify_on) {
+                        let _ = app3.emit("anomaly", &saved);
+                    }
+                }
             }
         }
     });
@@ -95,8 +105,16 @@ pub async fn start(state: Arc<AppState>, app: AppHandle, data_dir: std::path::Pa
                         digest: String::new(),
                     };
                     if let Ok(j) = st_t.journal.lock() {
-                        if let Ok(saved) = j.insert_incident(incident) {
-                            let _ = app_t.emit("anomaly", &saved);
+                        if let Ok(Some(saved)) = j.insert_incident_if_new(incident, 10 * 60 * 1000) {
+                            let notify_on = st_t
+                                .settings
+                                .lock()
+                                .map(|s| s.desktop_notifications_enabled)
+                                .unwrap_or(true);
+                            let key = format!("deception:{}:{}", saved.rule, saved.pid);
+                            if st_t.alert_gate.should_emit(&key, "high", notify_on) {
+                                let _ = app_t.emit("anomaly", &saved);
+                            }
                         }
                     }
                 }
@@ -134,8 +152,16 @@ pub async fn start(state: Arc<AppState>, app: AppHandle, data_dir: std::path::Pa
                         digest: String::new(),
                     };
                     if let Ok(j) = st_h.journal.lock() {
-                        if let Ok(saved) = j.insert_incident(incident) {
-                            let _ = app_h.emit("anomaly", &saved);
+                        if let Ok(Some(saved)) = j.insert_incident_if_new(incident, 10 * 60 * 1000) {
+                            let notify_on = st_h
+                                .settings
+                                .lock()
+                                .map(|s| s.desktop_notifications_enabled)
+                                .unwrap_or(true);
+                            let key = format!("honeypot:{}", saved.rule);
+                            if st_h.alert_gate.should_emit(&key, "high", notify_on) {
+                                let _ = app_h.emit("anomaly", &saved);
+                            }
                         }
                     }
                 }
@@ -147,24 +173,59 @@ pub async fn start(state: Arc<AppState>, app: AppHandle, data_dir: std::path::Pa
 }
 
 async fn behavioral_scan_loop(engine: Arc<BehaviorEngine>, state: Arc<AppState>, app: AppHandle) {
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    let mut interval = tokio::time::interval(Duration::from_secs(10));
+    let mut last_alert_by_proc: std::collections::HashMap<String, std::time::Instant> =
+        std::collections::HashMap::new();
+    let cooldown = Duration::from_secs(15 * 60);
+
     loop {
         interval.tick().await;
+        let inspect_on = state
+            .settings
+            .lock()
+            .map(|s| s.process_inspection_enabled)
+            .unwrap_or(true);
+        if !inspect_on {
+            continue;
+        }
         let pids = match collect_all_pids() { Ok(p) => p, Err(_) => continue };
+        let now = std::time::Instant::now();
+        if last_alert_by_proc.len() > 1024 {
+            last_alert_by_proc.retain(|_, ts| now.duration_since(*ts) < cooldown);
+        }
         for pid in pids {
             let obs = match BehaviorEngine::collect_observation(pid) { Some(o) => o, None => continue };
             if let Some(anomaly) = engine.observe(obs) {
+                let proc_key = format!("BEH-001:{}:{}", anomaly.name, anomaly.pid);
+                if let Some(prev) = last_alert_by_proc.get(&proc_key) {
+                    if now.duration_since(*prev) < cooldown {
+                        continue;
+                    }
+                }
+                last_alert_by_proc.insert(proc_key.clone(), now);
+
                 let _ = app.emit("behavioral-anomaly", &anomaly);
+                let is_high = anomaly.anomaly_score > 70.0;
                 let incident = ThreatIncident {
                     id: Uuid::new_v4().to_string(), kind: "behavioral_deviation".into(),
-                    severity: if anomaly.anomaly_score > 70.0 { Severity::High } else { Severity::Medium },
+                    severity: if is_high { Severity::High } else { Severity::Medium },
                     risk_score: anomaly.anomaly_score,
                     pid: anomaly.pid, ppid: 0, process: anomaly.name.clone(), cmdline: vec![], exe_path: None,
                     rule: "BEH-001".into(), confidence: anomaly.confidence.clone(), reason: anomaly.reason.clone(),
                     ancestors: vec![], ts: Utc.timestamp_millis_opt(anomaly.ts).single().unwrap_or_else(Utc::now), resolved: false, digest: String::new(),
                 };
                 if let Ok(j) = state.journal.lock() {
-                    if let Ok(saved) = j.insert_incident(incident) { let _ = app.emit("anomaly", &saved); }
+                    if let Ok(Some(saved)) = j.insert_incident_if_new(incident, 15 * 60 * 1000) {
+                        let notify_on = state
+                            .settings
+                            .lock()
+                            .map(|s| s.desktop_notifications_enabled)
+                            .unwrap_or(true);
+                        let sev = if is_high { "high" } else { "medium" };
+                        if state.alert_gate.should_emit(&proc_key, sev, notify_on) {
+                            let _ = app.emit("anomaly", &saved);
+                        }
+                    }
                 }
             }
         }

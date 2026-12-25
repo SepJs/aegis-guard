@@ -84,8 +84,20 @@ fn handle_net_event(ev: NetEvent, state: &Arc<AppState>, app: &AppHandle) {
             ancestors: vec![], ts: Utc.timestamp_millis_opt(ev.ts_ms).single().unwrap_or_else(Utc::now), resolved: false, digest: String::new(),
         };
         match state.journal.lock() {
-            Ok(j) => match j.insert_incident(incident) {
-                Ok(saved) => { info!(id = %saved.id, rule = %saved.rule, "net incident persisted"); let _ = app.emit("net-anomaly", &saved); }
+            Ok(j) => match j.insert_incident_if_new(incident, 10 * 60 * 1000) {
+                Ok(Some(saved)) => {
+                    info!(id = %saved.id, rule = %saved.rule, "net incident persisted");
+                    let notify_on = state
+                        .settings
+                        .lock()
+                        .map(|s| s.desktop_notifications_enabled)
+                        .unwrap_or(true);
+                    let key = format!("net:{}:{}:{}", saved.rule, ev.remote_ip, ev.pid);
+                    if state.alert_gate.should_emit(&key, &alert.confidence, notify_on) {
+                        let _ = app.emit("net-anomaly", &saved);
+                    }
+                }
+                Ok(None) => debug!(rule = %alert.rule, pid = ev.pid, "duplicate net incident suppressed"),
                 Err(e) => error!("journal insert: {}", e),
             },
             Err(e) => error!("journal lock poisoned: {}", e),

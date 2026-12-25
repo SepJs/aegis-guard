@@ -1,4 +1,4 @@
-import { useState, useReducer, useEffect } from "react";
+import { useState, useReducer, useEffect, Component, type ReactNode } from "react";
 import Sidebar, { View } from "./components/Sidebar";
 import ProcessList from "./components/ProcessList";
 import TelemetryLogPanel from "./components/TelemetryLogPanel";
@@ -9,7 +9,7 @@ import AuditLogPanel from "./components/AuditLogPanel";
 import ThreatIntelPanel from "./components/ThreatIntelPanel";
 import CanaryPanel from "./components/CanaryPanel";
 import NetworkObserverPanel from "./components/NetworkObserverPanel";
-import SandboxPanel from "./components/SandboxPanel";
+import DeviceGuardPanel from "./components/DeviceGuardPanel";
 import AnomalyBanner from "./components/AnomalyBanner";
 import InstallModal from "./components/InstallModal";
 import SettingsPanel from "./components/SettingsPanel";
@@ -30,7 +30,7 @@ const VIEW_TITLES: Record<View, string> = {
   processes: "Live Process Monitor",
   telemetry: "System Telemetry Stream",
   network: "Network IDS & Packet Inspector",
-  sandbox: "Isolated Malware Sandbox",
+  devices: "Connected Devices & USB Scanner",
   journal: "Threat Incident Journal",
   forensics: "Antivirus & Entropy Forensics",
   debug: "Suppressed Whitelist Events",
@@ -39,6 +39,47 @@ const VIEW_TITLES: Record<View, string> = {
   canary: "Canary Honeytoken Tripwires",
   settings: "Settings & Storage",
 };
+
+class PanelErrorBoundary extends Component<
+  { resetKey: string; children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  state = { hasError: false, message: "" };
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || "Unexpected rendering error." };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false, message: "" });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="panel" style={{ padding: 24 }}>
+          <div className="empty-state" style={{ gap: 10 }}>
+            <span className="empty-icon" style={{ color: "var(--redl)" }}>⚠</span>
+            <div style={{ fontWeight: 700, color: "var(--redl)" }}>PANEL RENDER ERROR</div>
+            <div style={{ fontSize: 12, color: "var(--tx2)", maxWidth: 460, textAlign: "center" }}>
+              {this.state.message}
+            </div>
+            <button
+              type="button"
+              className="sm-btn"
+              onClick={() => this.setState({ hasError: false, message: "" })}
+            >
+              RESET PANEL
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 function AppShell() {
   const [view, setView] = useState<View>("processes");
@@ -129,17 +170,19 @@ function AppShell() {
 
         <AnomalyBanner />
         {showInstallModal && <InstallModal onClose={() => setShowInstallModal(false)} />}
-        {view === "processes" && <ProcessList />}
-        {view === "telemetry" && <TelemetryLogPanel />}
-        {view === "network" && <NetworkObserverPanel />}
-        {view === "sandbox" && <SandboxPanel />}
-        {view === "journal" && <ThreatJournal />}
-        {view === "forensics" && <ForensicsPanel />}
-        {view === "debug" && <DebugLogPanel />}
-        {view === "audit" && <AuditLogPanel />}
-        {view === "intel" && <ThreatIntelPanel />}
-        {view === "canary" && <CanaryPanel />}
-        {view === "settings" && <SettingsPanel />}
+        <PanelErrorBoundary resetKey={view}>
+          {view === "processes" && <ProcessList />}
+          {view === "telemetry" && <TelemetryLogPanel />}
+          {view === "network" && <NetworkObserverPanel />}
+          {view === "devices" && <DeviceGuardPanel />}
+          {view === "journal" && <ThreatJournal />}
+          {view === "forensics" && <ForensicsPanel />}
+          {view === "debug" && <DebugLogPanel />}
+          {view === "audit" && <AuditLogPanel />}
+          {view === "intel" && <ThreatIntelPanel />}
+          {view === "canary" && <CanaryPanel />}
+          {view === "settings" && <SettingsPanel />}
+        </PanelErrorBoundary>
       </div>
     </div>
   );

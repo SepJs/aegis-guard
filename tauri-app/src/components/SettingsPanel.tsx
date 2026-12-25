@@ -24,6 +24,19 @@ const TRACE_CAP_OPTIONS: SelectOption<number>[] = [
   { value: 250, label: "250 Entries" },
 ];
 
+const UPDATE_CHANNEL_OPTIONS: SelectOption<"stable" | "lts" | "canary">[] = [
+  { value: "stable", label: "Stable (Recommended)" },
+  { value: "lts", label: "LTS (Server / Datacenter)" },
+  { value: "canary", label: "Canary (Early Builds)" },
+];
+
+const UPDATE_INTERVAL_OPTIONS: SelectOption<number>[] = [
+  { value: 1, label: "Every 1 Hour" },
+  { value: 6, label: "Every 6 Hours (Default)" },
+  { value: 12, label: "Every 12 Hours" },
+  { value: 24, label: "Daily (24 Hours)" },
+];
+
 export type ThemeId = "cyber-purple" | "dark-void" | "github-dark" | "obsidian-matrix";
 
 interface ThemeOption {
@@ -102,9 +115,14 @@ export default function SettingsPanel() {
   const [permKill, setPermKill] = useState(true);
   const [permNetAdmin, setPermNetAdmin] = useState(true);
   const [permAutoUpdate, setPermAutoUpdate] = useState(true);
+  const [permAutoApply, setPermAutoApply] = useState(false);
+  const [updateChannel, setUpdateChannel] = useState<"stable" | "lts" | "canary">("stable");
+  const [updateIntervalHours, setUpdateIntervalHours] = useState<number>(6);
   const [permTamperProof, setPermTamperProof] = useState(true);
   const [permRealtimeAv, setPermRealtimeAv] = useState(true);
+  const [permNotifications, setPermNotifications] = useState(true);
   const [savingPerms, setSavingPerms] = useState(false);
+  const [versionPolicy, setVersionPolicy] = useState<any>(null);
 
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
   const [statusNotice, setStatusNotice] = useState<{ text: string; isError?: boolean } | null>(null);
@@ -129,11 +147,12 @@ export default function SettingsPanel() {
 
   async function loadAllSettings() {
     try {
-      const [stats, cfg, sysCfg, rtInfo] = await Promise.all([
+      const [stats, cfg, sysCfg, rtInfo, verPolicy] = await Promise.all([
         invoke<StorageStats>("get_storage_stats"),
         invoke<AutoPruneConfig>("get_auto_prune_config"),
         invoke<SystemSettings>("get_system_settings"),
         invoke<RuntimeInfo>("get_runtime_info"),
+        invoke<any>("get_version_policy").catch(() => null),
       ]);
       if (stats) setStorageStats(stats);
       if (cfg) {
@@ -150,9 +169,14 @@ export default function SettingsPanel() {
         setPermNetAdmin(Boolean(sysCfg.net_admin_enabled));
         setPermTamperProof(Boolean(sysCfg.tamper_proof_audit));
         setPermAutoUpdate(Boolean(sysCfg.auto_update_enabled));
+        setPermAutoApply(Boolean(sysCfg.auto_apply_updates));
+        if (sysCfg.auto_update_channel) setUpdateChannel(sysCfg.auto_update_channel);
+        if (sysCfg.auto_update_interval_hours) setUpdateIntervalHours(sysCfg.auto_update_interval_hours);
         setPermRealtimeAv(Boolean(sysCfg.realtime_av_enabled));
+        setPermNotifications(sysCfg.desktop_notifications_enabled !== false);
       }
       if (rtInfo) setRuntimeInfo(rtInfo);
+      if (verPolicy) setVersionPolicy(verPolicy);
     } catch (err) {
       console.error("Failed to load settings:", err);
     }
@@ -228,7 +252,7 @@ export default function SettingsPanel() {
     flashNotice("Theme applied and saved");
   };
 
-  const handleSavePerms = async () => {
+  const persistSystemSettings = async (overrides: Partial<SystemSettings> = {}) => {
     setSavingPerms(true);
     try {
       const saved = await invoke<SystemSettings>("update_system_settings", {
@@ -237,7 +261,12 @@ export default function SettingsPanel() {
         net_admin_enabled: permNetAdmin,
         tamper_proof_audit: permTamperProof,
         auto_update_enabled: permAutoUpdate,
+        auto_apply_updates: permAutoApply,
+        auto_update_channel: updateChannel,
+        auto_update_interval_hours: updateIntervalHours,
         realtime_av_enabled: permRealtimeAv,
+        desktop_notifications_enabled: permNotifications,
+        ...overrides,
       });
       if (saved) {
         setPermEBPF(saved.process_inspection_enabled);
@@ -245,15 +274,23 @@ export default function SettingsPanel() {
         setPermNetAdmin(saved.net_admin_enabled);
         setPermTamperProof(saved.tamper_proof_audit);
         setPermAutoUpdate(saved.auto_update_enabled);
+        setPermAutoApply(Boolean(saved.auto_apply_updates));
+        if (saved.auto_update_channel) setUpdateChannel(saved.auto_update_channel);
+        if (saved.auto_update_interval_hours) setUpdateIntervalHours(saved.auto_update_interval_hours);
         setPermRealtimeAv(saved.realtime_av_enabled);
+        setPermNotifications(saved.desktop_notifications_enabled !== false);
       }
-      flashNotice("Security & capability configuration persisted to disk");
+      const rt = await invoke<RuntimeInfo>("get_runtime_info").catch(() => null);
+      if (rt) setRuntimeInfo(rt);
+      flashNotice("Setting saved & active immediately");
     } catch (err: any) {
       flashNotice(`Failed to persist configuration: ${err?.message || String(err)}`, true);
     } finally {
       setSavingPerms(false);
     }
   };
+
+  const handleSavePerms = () => persistSystemSettings();
 
   return (
     <div className="panel" id="settings-panel" style={{ overflowY: "auto", padding: 20 }}>
@@ -376,7 +413,10 @@ export default function SettingsPanel() {
               badgeColor: "var(--teall)",
               desc: "Inspects running /proc executables and command lines against SHA-256 threat intel feeds and byte signatures.",
               checked: permRealtimeAv,
-              onChange: setPermRealtimeAv,
+              onToggle: (v: boolean) => {
+                setPermRealtimeAv(v);
+                persistSystemSettings({ realtime_av_enabled: v });
+              },
             },
             {
               id: "chk-perm-ebpf",
@@ -385,7 +425,10 @@ export default function SettingsPanel() {
               badgeColor: "var(--vl)",
               desc: "Evaluates parent-child execution trees, volatile path launches, and obfuscated command pipelines.",
               checked: permEBPF,
-              onChange: setPermEBPF,
+              onToggle: (v: boolean) => {
+                setPermEBPF(v);
+                persistSystemSettings({ process_inspection_enabled: v });
+              },
             },
             {
               id: "chk-perm-kill",
@@ -394,7 +437,10 @@ export default function SettingsPanel() {
               badgeColor: "var(--redl)",
               desc: "Permits sending SIGTERM/SIGSTOP signals to terminate or freeze confirmed malicious processes.",
               checked: permKill,
-              onChange: setPermKill,
+              onToggle: (v: boolean) => {
+                setPermKill(v);
+                persistSystemSettings({ active_kill_enabled: v });
+              },
             },
             {
               id: "chk-perm-net",
@@ -403,25 +449,58 @@ export default function SettingsPanel() {
               badgeColor: "var(--vl)",
               desc: "Enables live /proc/net socket inspection, ARP MAC collision alerts, and Go packet daemon monitoring.",
               checked: permNetAdmin,
-              onChange: setPermNetAdmin,
+              onToggle: (v: boolean) => {
+                setPermNetAdmin(v);
+                persistSystemSettings({ net_admin_enabled: v });
+              },
             },
             {
               id: "chk-perm-tamper",
               title: "Cryptographic Tamper-Proof Audit Chain",
               badge: runtimeInfo?.audit_hash_algo || "SHA-256",
-              badgeColor: "var(--teall)",
-              desc: "Links every remediation and configuration change into a verifiable cryptographic digest chain.",
+              badgeColor: permTamperProof ? "var(--teall)" : "var(--amberl)",
+              desc: "Links every remediation and configuration change into a verifiable SHA-256 digest chain.",
               checked: permTamperProof,
-              onChange: setPermTamperProof,
+              onToggle: (v: boolean) => {
+                setPermTamperProof(v);
+                persistSystemSettings({ tamper_proof_audit: v });
+              },
             },
             {
               id: "chk-perm-update",
-              title: "Automated Threat Intel & Signature Updates",
-              badge: "FEED SYNC",
+              title: "Automated Update & Release Checks",
+              badge: "GITHUB SYNC",
               badgeColor: "var(--tx1)",
-              desc: "Allows background signature feed checks and rule database reloads.",
+              desc: `Checks GitHub Releases every ${updateIntervalHours}h on the ${updateChannel.toUpperCase()} channel and notifies once per newer version.`,
               checked: permAutoUpdate,
-              onChange: setPermAutoUpdate,
+              onToggle: (v: boolean) => {
+                setPermAutoUpdate(v);
+                persistSystemSettings({ auto_update_enabled: v });
+              },
+            },
+            {
+              id: "chk-perm-auto-apply",
+              title: "Auto-Stage Verified Updates (SHA-256)",
+              badge: "SIGNED STAGE",
+              badgeColor: "var(--vl)",
+              desc: "Automatically downloads and verifies SHA256SUMS.txt for your OS package when a newer release is found.",
+              checked: permAutoApply,
+              onToggle: (v: boolean) => {
+                setPermAutoApply(v);
+                persistSystemSettings({ auto_apply_updates: v });
+              },
+            },
+            {
+              id: "chk-perm-notifications",
+              title: "Alert Banner Notifications (Deduplicated)",
+              badge: "RATE LIMITED",
+              badgeColor: "var(--teall)",
+              desc: "Shows high/critical alert banners with 5-minute deduplication and burst throttling (max 3/min).",
+              checked: permNotifications,
+              onToggle: (v: boolean) => {
+                setPermNotifications(v);
+                persistSystemSettings({ desktop_notifications_enabled: v });
+              },
             },
           ].map((row, idx, arr) => (
             <div
@@ -449,12 +528,47 @@ export default function SettingsPanel() {
                 aria-checked={row.checked}
                 aria-label={row.title}
                 className={`toggle-switch ${row.checked ? "toggle-switch--on" : ""}`}
-                onClick={() => row.onChange(!row.checked)}
+                onClick={() => row.onToggle(!row.checked)}
               >
                 <span className="toggle-knob" />
               </button>
             </div>
           ))}
+
+          <div className="responsive-two-col" style={{ padding: "12px 0", borderTop: "1px solid var(--border-dim)" }}>
+            <div>
+              <label htmlFor="select-update-channel" style={{ fontSize: 11, fontWeight: 600, color: "var(--tx2)", display: "block", marginBottom: 6 }}>
+                Release Update Channel
+              </label>
+              <CustomSelect
+                id="select-update-channel"
+                ariaLabel="Release Update Channel"
+                fullWidth
+                value={updateChannel}
+                options={UPDATE_CHANNEL_OPTIONS}
+                onChange={(val) => {
+                  setUpdateChannel(val);
+                  persistSystemSettings({ auto_update_channel: val });
+                }}
+              />
+            </div>
+            <div>
+              <label htmlFor="select-update-interval" style={{ fontSize: 11, fontWeight: 600, color: "var(--tx2)", display: "block", marginBottom: 6 }}>
+                Auto-Update Check Frequency
+              </label>
+              <CustomSelect
+                id="select-update-interval"
+                ariaLabel="Auto-Update Check Frequency"
+                fullWidth
+                value={updateIntervalHours}
+                options={UPDATE_INTERVAL_OPTIONS}
+                onChange={(val) => {
+                  setUpdateIntervalHours(val);
+                  persistSystemSettings({ auto_update_interval_hours: val });
+                }}
+              />
+            </div>
+          </div>
         </div>
 
         <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
@@ -487,7 +601,7 @@ export default function SettingsPanel() {
               Storage Hygiene &amp; Forensic Log Pruner
             </div>
             <div style={{ fontSize: 11.5, color: "var(--tx2)", marginTop: 2 }}>
-              Purges expired debug trace logs, quarantine artifacts, and temporary sandbox workspaces.
+              Purges expired debug trace logs, quarantine artifacts, and temporary scan caches.
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -624,7 +738,7 @@ export default function SettingsPanel() {
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10, marginTop: 14, fontSize: 11.5 }}>
             {[
               { id: "chk-clean-temp", label: "Quarantine & Temp Files", val: cleanTempFiles, set: setCleanTempFiles },
-              { id: "chk-clean-sandbox", label: "Sandbox Scratch Workspaces", val: cleanSandbox, set: setCleanSandbox },
+              { id: "chk-clean-sandbox", label: "Temporary Scan Artifacts", val: cleanSandbox, set: setCleanSandbox },
               { id: "chk-clean-pcap", label: "Packet Buffers", val: cleanPcap, set: setCleanPcap },
             ].map((item) => (
               <div
@@ -726,7 +840,13 @@ export default function SettingsPanel() {
           <div>
             <span style={{ color: "var(--tx2)" }}>Version: </span>
             <span className="mono" style={{ color: "var(--tx0)", fontWeight: 600 }}>
-              v{runtimeInfo?.app_version || "1.3.0"} ({runtimeInfo?.engine_version || "4.6.0"})
+              v{runtimeInfo?.app_version || "1.3.1"} ({runtimeInfo?.engine_version || "6.1.0-ENTERPRISE"})
+            </span>
+          </div>
+          <div>
+            <span style={{ color: "var(--tx2)" }}>Signature DB: </span>
+            <span className="mono" style={{ color: "var(--vl)", fontWeight: 600 }}>
+              {runtimeInfo?.signature_db_version || "2026.12.25.1-ENT"}
             </span>
           </div>
           <div>
@@ -743,7 +863,7 @@ export default function SettingsPanel() {
           </div>
           <div>
             <span style={{ color: "var(--tx2)" }}>Audit Digest: </span>
-            <span className="mono" style={{ color: "var(--vl)", fontWeight: 600 }}>
+            <span className="mono" style={{ color: runtimeInfo?.audit_hash_algo === "DISABLED" ? "var(--amberl)" : "var(--vl)", fontWeight: 600 }}>
               {runtimeInfo?.audit_hash_algo || "SHA-256"}
             </span>
           </div>
@@ -760,6 +880,16 @@ export default function SettingsPanel() {
             </span>
           </div>
         </div>
+        {versionPolicy?.rules && (
+          <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border-dim)", fontSize: 11, color: "var(--tx2)", display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ fontWeight: 700, color: "var(--tx1)" }}>
+              Versioning Policy ({versionPolicy.format}) — {versionPolicy.roadmap_stage}
+            </div>
+            <div><strong className="mono" style={{ color: "var(--redl)" }}>X.0.0</strong> {versionPolicy.rules.major.meaning}</div>
+            <div><strong className="mono" style={{ color: "var(--vl)" }}>0.Y.0</strong> {versionPolicy.rules.minor.meaning}</div>
+            <div><strong className="mono" style={{ color: "var(--teall)" }}>0.0.Z</strong> {versionPolicy.rules.patch.meaning}</div>
+          </div>
+        )}
       </div>
     </div>
   );

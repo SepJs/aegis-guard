@@ -498,8 +498,8 @@ a{color:var(--vl);text-decoration:none}
 
 .glass-panel{background:var(--bg1);border:1px solid var(--border);border-radius:8px}
 
-.sandbox-split{display:flex;flex:1;overflow:hidden;min-height:0}
-.sandbox-sidebar{width:310px;flex-shrink:0;border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--bg0);overflow-y:auto}
+.devices-split{display:flex;flex:1;overflow:hidden;min-height:0}
+.devices-sidebar{width:320px;flex-shrink:0;border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--bg0);overflow-y:auto}
 
 button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--v);outline-offset:2px}
 
@@ -532,8 +532,8 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
   .forensics-target-grid{grid-template-columns:repeat(auto-fit, minmax(150px, 1fr))}
   .responsive-two-col{grid-template-columns:1fr}
   .forensics-split{grid-template-columns:1fr;overflow-y:auto}
-  .sandbox-split{flex-direction:column;overflow-y:auto}
-  .sandbox-sidebar{width:100%;max-height:220px;border-right:none;border-bottom:1px solid var(--border)}
+  .devices-split{flex-direction:column;overflow-y:auto}
+  .devices-sidebar{width:100%;max-height:240px;border-right:none;border-bottom:1px solid var(--border)}
 }
 
 ::-webkit-scrollbar{width:6px;height:6px}
